@@ -3,31 +3,65 @@ import '../models/apunte.dart';
 import '../models/curso.dart';
 import '../models/mensaje_chat.dart';
 import '../models/tarea.dart';
+import 'database_service.dart';
+import 'moodle_scraper_service.dart';
+import 'session_service.dart';
 
-/// Servicio central de datos y lógica de negocio del Aula Virtual (Mock realista 2º DAM).
+/// Resultado devuelto a la interfaz tras pulsar el botón "Sincronizar".
+class ResultadoSincronizacionUI {
+  final bool exito;
+  final bool requiereLogin;
+  final String mensaje;
+
+  const ResultadoSincronizacionUI({
+    required this.exito,
+    this.requiereLogin = false,
+    required this.mensaje,
+  });
+}
+
+/// Servicio central de datos y estado reactivo del Aula Virtual.
+/// Gestiona la carga desde caché SQLite, la extracción real mediante
+/// `MoodleScraperService` y el motor contextual del Asistente IA.
 class AulaVirtualService extends ChangeNotifier {
+  final SessionService _sessionService;
+  final DatabaseService _databaseService;
+  late final MoodleScraperService _scraperService;
+
   int _seccionActiva = 0; // 0: IA, 1: Asignaturas, 2: Tareas y Apuntes, 3: Aula Web
   String _busqueda = '';
   String? _cursoSeleccionadoId;
   bool _sincronizando = false;
-  String _ultimaSincronizacion = 'Hace 4 min';
-  String _urlAulaWebActiva = 'https://aulavirtual.educamosclm.es/my/';
-  String _tituloAulaWebActivo = 'Portal Principal · EducamosCLM';
+  bool _usandoDatosReales = false;
+  String _ultimaSincronizacion = 'Datos de muestra';
+  String _urlAulaWebActiva =
+      'https://aulasciclos2627.castillalamancha.es/my/courses.php';
+  String _tituloAulaWebActivo = 'Mis Cursos · Aula Ciclos CLM';
 
-  late final List<Curso> _cursos;
+  late List<Curso> _cursos;
   late List<Tarea> _tareas;
-  late final List<Apunte> _apuntes;
-  late final List<MensajeChat> _mensajes;
+  late List<Apunte> _apuntes;
+  late List<MensajeChat> _mensajes;
 
   static const List<String> sugerenciasRapidasIA = [
-    '¿Qué entregas tengo esta semana?',
-    'Tareas pendientes de PMDM y AD',
+    '¿Qué entregas tengo pendientes?',
+    'Resumen de mis asignaturas',
     'Planificar estudio de hoy',
-    'Resumen de apuntes de Flutter',
+    '¿Qué apuntes tengo disponibles?',
     '¿Qué tareas ya he entregado?',
   ];
 
-  AulaVirtualService() {
+  AulaVirtualService({
+    SessionService? sessionService,
+    DatabaseService? databaseService,
+    MoodleScraperService? scraperService,
+  })  : _sessionService = sessionService ?? SessionService.instance,
+        _databaseService = databaseService ?? DatabaseService.instance {
+    _scraperService = scraperService ??
+        MoodleScraperService(
+          sessionService: _sessionService,
+          databaseService: _databaseService,
+        );
     _inicializarDatosMock();
   }
 
@@ -36,6 +70,7 @@ class AulaVirtualService extends ChangeNotifier {
   String get busqueda => _busqueda;
   String? get cursoSeleccionadoId => _cursoSeleccionadoId;
   bool get sincronizando => _sincronizando;
+  bool get usandoDatosReales => _usandoDatosReales;
   String get ultimaSincronizacion => _ultimaSincronizacion;
   String get urlAulaWebActiva => _urlAulaWebActiva;
   String get tituloAulaWebActivo => _tituloAulaWebActivo;
@@ -55,6 +90,35 @@ class AulaVirtualService extends ChangeNotifier {
       if (c.id == id) return c;
     }
     return null;
+  }
+
+  /// Carga al arranque los cursos, tareas y apuntes persistidos en SQLite si existen.
+  Future<void> cargarCacheLocal() async {
+    try {
+      final hayCache = await _databaseService.tieneDatosCacheados();
+      if (!hayCache) return;
+
+      final cursosDb = await _databaseService.obtenerCursos();
+      final tareasDb = await _databaseService.obtenerTareas();
+      final apuntesDb = await _databaseService.obtenerApuntes();
+
+      if (cursosDb.isNotEmpty) {
+        _aplicarDatosSincronizados(
+          cursos: cursosDb,
+          tareas: tareasDb,
+          apuntes: apuntesDb,
+          etiquetaEstado: 'Caché SQLite',
+        );
+        debugPrint(
+          '[EduAICLM][Cache SQLite] Cargados desde almacenamiento local -> '
+          'Cursos: ${cursosDb.length} | '
+          'Tareas: ${tareasDb.length} | '
+          'Apuntes: ${apuntesDb.length}',
+        );
+      }
+    } catch (e) {
+      debugPrint('[EduAICLM][AulaVirtualService] Error leyendo caché SQLite: $e');
+    }
   }
 
   /// Lista de tareas filtradas por curso opcional y por el buscador superior.
@@ -80,7 +144,8 @@ class AulaVirtualService extends ChangeNotifier {
           a.titulo.toLowerCase().contains(q) ||
           a.asignaturaNombre.toLowerCase().contains(q) ||
           a.asignaturaCodigo.toLowerCase().contains(q) ||
-          a.unidad.toLowerCase().contains(q);
+          a.unidad.toLowerCase().contains(q) ||
+          a.formato.toLowerCase().contains(q);
       return coincideCurso && coincideBusqueda;
     }).toList();
   }
@@ -110,38 +175,146 @@ class AulaVirtualService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Simula una sincronización con el servidor Moodle de EducamosCLM.
-  Future<void> sincronizarConEducamos() async {
-    if (_sincronizando) return;
+  /// Extrae en tiempo real los cursos, tareas y apuntes desde Moodle usando
+  /// `MoodleScraperService`, los guarda en SQLite y recarga las listas de la UI.
+  Future<ResultadoSincronizacionUI> sincronizarConEducamos() async {
+    if (_sincronizando) {
+      return const ResultadoSincronizacionUI(
+        exito: false,
+        mensaje: 'Ya hay una sincronización en curso...',
+      );
+    }
+
+    if (!_sessionService.isConnected) {
+      return const ResultadoSincronizacionUI(
+        exito: false,
+        requiereLogin: true,
+        mensaje:
+            'Inicia sesión primero en "Aula Web" para sincronizar tus cursos reales.',
+      );
+    }
+
     _sincronizando = true;
     notifyListeners();
 
-    await Future<void>.delayed(const Duration(milliseconds: 900));
+    try {
+      final resultado = await _scraperService.sincronizarTodo();
 
-    _sincronizando = false;
-    _ultimaSincronizacion = 'Justo ahora';
+      // Recargar desde SQLite para verificar persistencia (con respaldo en memoria)
+      var cursosFinales = await _databaseService.obtenerCursos();
+      var tareasFinales = await _databaseService.obtenerTareas();
+      var apuntesFinales = await _databaseService.obtenerApuntes();
+
+      if (cursosFinales.isEmpty && resultado.cursos.isNotEmpty) {
+        cursosFinales = resultado.cursos;
+        tareasFinales = resultado.tareas;
+        apuntesFinales = resultado.apuntes;
+      }
+
+      _aplicarDatosSincronizados(
+        cursos: cursosFinales,
+        tareas: tareasFinales,
+        apuntes: apuntesFinales,
+        etiquetaEstado: 'Sincronizado ahora',
+      );
+
+      debugPrint(
+        '[EduAICLM][Sincronizar] Guardados en SQLite -> '
+        'Cursos: ${cursosFinales.length}, '
+        'Tareas: ${tareasFinales.length}, '
+        'Apuntes: ${apuntesFinales.length}',
+      );
+
+      _sincronizando = false;
+      notifyListeners();
+
+      return ResultadoSincronizacionUI(
+        exito: true,
+        mensaje:
+            'Sincronizados ${cursosFinales.length} cursos, '
+            '${tareasFinales.length} tareas y ${apuntesFinales.length} apuntes.',
+      );
+    } on MoodleSessionRequiredException catch (e) {
+      _sincronizando = false;
+      notifyListeners();
+      return ResultadoSincronizacionUI(
+        exito: false,
+        requiereLogin: true,
+        mensaje: e.message,
+      );
+    } catch (e) {
+      debugPrint('[EduAICLM][Sincronizar] Error durante la sincronización: $e');
+      _sincronizando = false;
+      notifyListeners();
+      return ResultadoSincronizacionUI(
+        exito: false,
+        mensaje: 'Error al sincronizar con el Aula Virtual: $e',
+      );
+    }
+  }
+
+  void _aplicarDatosSincronizados({
+    required List<Curso> cursos,
+    required List<Tarea> tareas,
+    required List<Apunte> apuntes,
+    required String etiquetaEstado,
+  }) {
+    _cursos = cursos;
+    _tareas = tareas;
+    _apuntes = apuntes;
+    _usandoDatosReales = true;
+    _ultimaSincronizacion = etiquetaEstado;
+
+    if (_cursoSeleccionadoId != null &&
+        !_cursos.any((c) => c.id == _cursoSeleccionadoId)) {
+      _cursoSeleccionadoId = null;
+    }
+
+    final pendientes = _tareas.where((t) => !t.entregada).toList();
+    final ahora = TimeOfDay.now();
+    final horaActual =
+        '${ahora.hour.toString().padLeft(2, '0')}:${ahora.minute.toString().padLeft(2, '0')}';
+
+    _mensajes = [
+      MensajeChat(
+        id: 'ai_real_sync',
+        esUsuario: false,
+        hora: horaActual,
+        texto:
+            '¡Datos reales cargados desde tu Aula Virtual (${_cursos.length} asignaturas, ${_tareas.length} tareas y ${_apuntes.length} recursos)! '
+            'Actualmente tienes ${pendientes.length} entregas pendientes:',
+        tareasSugeridas: pendientes.take(4).toList(),
+      ),
+    ];
+
     notifyListeners();
   }
 
-  /// Alterna el estado de entrega de una tarea y actualiza las tarjetas del chat.
-  void alternarEstadoEntrega(String tareaId) {
+  /// Alterna el estado de entrega de una tarea, actualizando memoria y SQLite.
+  Future<void> alternarEstadoEntrega(String tareaId) async {
+    bool? nuevoEstadoGlobal;
+
     _tareas = _tareas.map((tarea) {
       if (tarea.id == tareaId) {
         final nuevoEstado = !tarea.entregada;
-        return tarea.copyWith(
-          entregada: nuevoEstado,
-          fechaLimiteTexto: nuevoEstado ? 'Entregada hoy' : '15 Dic · 23:59',
-        );
+        nuevoEstadoGlobal = nuevoEstado;
+        return tarea.copyWith(entregada: nuevoEstado);
       }
       return tarea;
     }).toList();
 
-    // Actualizar referencias en los mensajes del chat para reflejar el estado en vivo
+    if (nuevoEstadoGlobal != null) {
+      await _databaseService.actualizarEstadoTarea(tareaId, nuevoEstadoGlobal!);
+    }
+
     for (int i = 0; i < _mensajes.length; i++) {
       final msg = _mensajes[i];
       if (msg.tareasSugeridas.isNotEmpty) {
         final actualizadas = msg.tareasSugeridas.map((t) {
-          return _tareas.firstWhere((actual) => actual.id == t.id, orElse: () => t);
+          return _tareas.firstWhere(
+            (actual) => actual.id == t.id,
+            orElse: () => t,
+          );
         }).toList();
         _mensajes[i] = MensajeChat(
           id: msg.id,
@@ -155,8 +328,11 @@ class AulaVirtualService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Envía una consulta al Asistente IA y genera una respuesta contextual con tarjetas de tareas.
-  Future<void> enviarMensajeIA(String textoUsuario, {bool cambiarAVistaIA = false}) async {
+  /// Envía una consulta al Asistente IA y genera una respuesta contextual.
+  Future<void> enviarMensajeIA(
+    String textoUsuario, {
+    bool cambiarAVistaIA = false,
+  }) async {
     final limpio = textoUsuario.trim();
     if (limpio.isEmpty) return;
 
@@ -178,7 +354,7 @@ class AulaVirtualService extends ChangeNotifier {
     );
     notifyListeners();
 
-    await Future<void>.delayed(const Duration(milliseconds: 450));
+    await Future<void>.delayed(const Duration(milliseconds: 350));
 
     final respuesta = _generarRespuestaContextual(limpio, horaActual);
     _mensajes.add(respuesta);
@@ -190,29 +366,69 @@ class AulaVirtualService extends ChangeNotifier {
     final pendientes = _tareas.where((t) => !t.entregada).toList();
     final entregadas = _tareas.where((t) => t.entregada).toList();
 
-    if (q.contains('pmdm') || q.contains('flutter') || q.contains('móvil')) {
-      final tareasPmdm = _tareas
-          .where((t) => t.asignaturaCodigo == 'PMDM' || (q.contains('ad') && t.asignaturaCodigo == 'AD'))
-          .where((t) => !t.entregada)
-          .toList();
+    // Buscar si menciona alguna asignatura concreta por nombre o código
+    for (final curso in _cursos) {
+      if (q.contains(curso.codigo.toLowerCase()) ||
+          q.contains(curso.nombre.toLowerCase())) {
+        final tareasCurso =
+            _tareas.where((t) => t.cursoId == curso.id).toList();
+        final apuntesCurso =
+            _apuntes.where((a) => a.cursoId == curso.id).toList();
+        return MensajeChat(
+          id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
+          esUsuario: false,
+          hora: hora,
+          texto:
+              'En "${curso.nombre}" (${curso.codigo}) tienes ${tareasCurso.where((t) => !t.entregada).length} tareas pendientes y ${apuntesCurso.length} apuntes/recursos disponibles:',
+          tareasSugeridas: tareasCurso.take(4).toList(),
+        );
+      }
+    }
+
+    if (q.contains('asignatura') || q.contains('curso') || q.contains('módulo')) {
+      final resumenCursos =
+          _cursos.map((c) => '• ${c.codigo}: ${c.nombre}').join('\n');
       return MensajeChat(
         id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
         esUsuario: false,
         hora: hora,
         texto:
-            'He revisado tus módulos de desarrollo. En PMDM recuerda aplicar separación en capas (theme, models, services, screens, widgets) antes de subir el repositorio. Aquí tienes las entregas activas relacionadas:',
-        tareasSugeridas: tareasPmdm.isNotEmpty ? tareasPmdm : pendientes.take(2).toList(),
+            'Tienes ${_cursos.length} asignaturas cargadas en la aplicación:\n$resumenCursos',
+        tareasSugeridas: pendientes.take(3).toList(),
       );
     }
 
-    if (q.contains('entregad') || q.contains('completad') || q.contains('nota')) {
+    if (q.contains('entregad') || q.contains('completad')) {
       return MensajeChat(
         id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
         esUsuario: false,
         hora: hora,
         texto:
-            'Actualmente llevas ${entregadas.length} prácticas entregadas y calificadas en EducamosCLM con una media de 9.25. Puedes revisar sus detalles o volver a abrirlas:',
-        tareasSugeridas: entregadas,
+            'Tienes ${entregadas.length} tareas marcadas como entregadas/completadas en tu Aula Virtual:',
+        tareasSugeridas: entregadas.take(4).toList(),
+      );
+    }
+
+    if (q.contains('apunte') || q.contains('recurso') || q.contains('resumen')) {
+      if (_apuntes.isEmpty) {
+        return MensajeChat(
+          id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
+          esUsuario: false,
+          hora: hora,
+          texto: 'Todavía no hay apuntes cargados. Pulsa "Sincronizar" tras iniciar sesión.',
+        );
+      }
+      final muestra = _apuntes
+          .take(5)
+          .map((a) => '• [${a.asignaturaCodigo}] ${a.titulo} (${a.formato})')
+          .join('\n');
+      return MensajeChat(
+        id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
+        esUsuario: false,
+        hora: hora,
+        texto:
+            'Dispone de ${_apuntes.length} apuntes y recursos sincronizados. Algunos destacados:\n$muestra',
+        tareasSugeridas: pendientes.take(2).toList(),
       );
     }
 
@@ -222,25 +438,11 @@ class AulaVirtualService extends ChangeNotifier {
         esUsuario: false,
         hora: hora,
         texto:
-            'Plan recomendado para hoy (bloque de 2h 30m):\n'
-            '1. Prioridad alta (60 min): cerrar la UI en Flutter de PMDM, que vence primero.\n'
-            '2. Prioridad media (50 min): probar los endpoints JWT con Postman para Acceso a Datos.\n'
-            '3. Repaso (40 min): revisar los apuntes de Sockets TCP en PSP.',
+            'Plan recomendado sobre tus ${_cursos.length} asignaturas:\n'
+            '1. Revisa y prioriza las ${pendientes.length} tareas pendientes de entrega.\n'
+            '2. Consulta los últimos recursos subidos (${_apuntes.length} disponibles en total).\n'
+            'Aquí tienes tus próximas entregas:',
         tareasSugeridas: pendientes.take(3).toList(),
-      );
-    }
-
-    if (q.contains('apunte') || q.contains('resumen')) {
-      final apunteDestacado = _apuntes.first;
-      return MensajeChat(
-        id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-        esUsuario: false,
-        hora: hora,
-        texto:
-            'Resumen rápido de "${apunteDestacado.titulo}" (${apunteDestacado.asignaturaCodigo}):\n'
-            '• ${apunteDestacado.puntosClave.join('\n• ')}\n\n'
-            'Te dejo debajo la práctica asociada donde debes aplicar estos conceptos:',
-        tareasSugeridas: pendientes.where((t) => t.asignaturaCodigo == 'PMDM').toList(),
       );
     }
 
@@ -249,8 +451,8 @@ class AulaVirtualService extends ChangeNotifier {
       esUsuario: false,
       hora: hora,
       texto:
-          'Tienes ${pendientes.length} entregas pendientes sincronizadas con EducamosCLM para esta semana. Te recomiendo empezar por las de fecha límite más próxima:',
-      tareasSugeridas: pendientes.take(3).toList(),
+          'Tienes ${pendientes.length} entregas pendientes de un total de ${_tareas.length} tareas sincronizadas. Puedes abrir cualquiera directamente:',
+      tareasSugeridas: pendientes.take(4).toList(),
     );
   }
 
@@ -264,7 +466,8 @@ class AulaVirtualService extends ChangeNotifier {
         aula: 'Aula B-204 · 2º DAM',
         icono: Icons.phone_iphone_rounded,
         progreso: 0.78,
-        urlAulaVirtual: 'https://aulavirtual.educamosclm.es/course/view.php?id=2041',
+        urlAulaVirtual:
+            'https://aulasciclos2627.castillalamancha.es/course/view.php?id=2041',
       ),
       Curso(
         id: 'c_ad',
@@ -274,7 +477,8 @@ class AulaVirtualService extends ChangeNotifier {
         aula: 'Lab Datos · 2º DAM',
         icono: Icons.storage_rounded,
         progreso: 0.65,
-        urlAulaVirtual: 'https://aulavirtual.educamosclm.es/course/view.php?id=2042',
+        urlAulaVirtual:
+            'https://aulasciclos2627.castillalamancha.es/course/view.php?id=2042',
       ),
       Curso(
         id: 'c_psp',
@@ -284,7 +488,8 @@ class AulaVirtualService extends ChangeNotifier {
         aula: 'Lab Redes · 2º DAM',
         icono: Icons.hub_outlined,
         progreso: 0.72,
-        urlAulaVirtual: 'https://aulavirtual.educamosclm.es/course/view.php?id=2043',
+        urlAulaVirtual:
+            'https://aulasciclos2627.castillalamancha.es/course/view.php?id=2043',
       ),
       Curso(
         id: 'c_di',
@@ -294,7 +499,8 @@ class AulaVirtualService extends ChangeNotifier {
         aula: 'Aula UX-102 · 2º DAM',
         icono: Icons.layers_outlined,
         progreso: 0.84,
-        urlAulaVirtual: 'https://aulavirtual.educamosclm.es/course/view.php?id=2044',
+        urlAulaVirtual:
+            'https://aulasciclos2627.castillalamancha.es/course/view.php?id=2044',
       ),
       Curso(
         id: 'c_sge',
@@ -304,7 +510,8 @@ class AulaVirtualService extends ChangeNotifier {
         aula: 'Aula ERP-105 · 2º DAM',
         icono: Icons.account_tree_outlined,
         progreso: 0.90,
-        urlAulaVirtual: 'https://aulavirtual.educamosclm.es/course/view.php?id=2045',
+        urlAulaVirtual:
+            'https://aulasciclos2627.castillalamancha.es/course/view.php?id=2045',
       ),
     ];
 
@@ -320,7 +527,8 @@ class AulaVirtualService extends ChangeNotifier {
         fechaLimiteTexto: '14 Dic · 23:59',
         entregada: false,
         formatoEntrega: 'Enlace GitHub + APK / ZIP',
-        urlEntrega: 'https://aulavirtual.educamosclm.es/mod/assign/view.php?id=88101',
+        urlEntrega:
+            'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=88101',
         icono: Icons.flutter_dash_outlined,
       ),
       Tarea(
@@ -334,7 +542,8 @@ class AulaVirtualService extends ChangeNotifier {
         fechaLimiteTexto: '16 Dic · 23:59',
         entregada: false,
         formatoEntrega: 'Repositorio Git + Colección Postman',
-        urlEntrega: 'https://aulavirtual.educamosclm.es/mod/assign/view.php?id=88102',
+        urlEntrega:
+            'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=88102',
         icono: Icons.api_rounded,
       ),
       Tarea(
@@ -348,7 +557,8 @@ class AulaVirtualService extends ChangeNotifier {
         fechaLimiteTexto: '18 Dic · 22:00',
         entregada: false,
         formatoEntrega: 'Proyecto Maven (.zip) + Memoria PDF',
-        urlEntrega: 'https://aulavirtual.educamosclm.es/mod/assign/view.php?id=88103',
+        urlEntrega:
+            'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=88103',
         icono: Icons.security_rounded,
       ),
       Tarea(
@@ -362,7 +572,8 @@ class AulaVirtualService extends ChangeNotifier {
         fechaLimiteTexto: '20 Dic · 23:59',
         entregada: false,
         formatoEntrega: 'Figma Link + Suite Widget Tests',
-        urlEntrega: 'https://aulavirtual.educamosclm.es/mod/assign/view.php?id=88104',
+        urlEntrega:
+            'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=88104',
         icono: Icons.palette_outlined,
       ),
       Tarea(
@@ -377,23 +588,9 @@ class AulaVirtualService extends ChangeNotifier {
         entregada: true,
         calificacion: 9.5,
         formatoEntrega: 'Addon Odoo (.zip)',
-        urlEntrega: 'https://aulavirtual.educamosclm.es/mod/assign/view.php?id=88089',
+        urlEntrega:
+            'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=88089',
         icono: Icons.extension_outlined,
-      ),
-      Tarea(
-        id: 't_06',
-        cursoId: 'c_pmdm',
-        asignaturaCodigo: 'PMDM',
-        asignaturaNombre: 'Prog. Multimedia y Dispositivos Móviles',
-        titulo: 'Laboratorio 3: Persistencia Local SQLite & Drift',
-        descripcion:
-            'Implementación de caché offline-first con migraciones versionadas y sincronización diferencial al recuperar conectividad.',
-        fechaLimiteTexto: 'Entregada · 9.0',
-        entregada: true,
-        calificacion: 9.0,
-        formatoEntrega: 'Repositorio GitHub',
-        urlEntrega: 'https://aulavirtual.educamosclm.es/mod/assign/view.php?id=88072',
-        icono: Icons.sd_storage_outlined,
       ),
     ];
 
@@ -405,7 +602,7 @@ class AulaVirtualService extends ChangeNotifier {
         asignaturaNombre: 'Prog. Multimedia y Dispositivos Móviles',
         titulo: 'UT4 · Arquitectura Limpia y Gestión de Estado en Flutter',
         unidad: 'Unidad 4',
-        formato: 'PDF + Código',
+        formato: 'PDF',
         tamano: '4.2 MB',
         fechaPublicacion: '11 Dic',
         resumen:
@@ -413,8 +610,9 @@ class AulaVirtualService extends ChangeNotifier {
         puntosClave: [
           'Separación estricta entre UI declarativa (screens/widgets) y lógica en services.',
           'Uso de ThemeData y tokens centralizados para mantener consistencia Dark UI.',
-          'Optimización del árbol de elementos con constructores const y ListenableBuilder.',
         ],
+        url:
+            'https://aulasciclos2627.castillalamancha.es/mod/resource/view.php?id=71001',
         icono: Icons.menu_book_rounded,
       ),
       Apunte(
@@ -432,66 +630,10 @@ class AulaVirtualService extends ChangeNotifier {
         puntosClave: [
           'Evitar FetchType.EAGER en relaciones @OneToMany de alta cardinalidad.',
           'Proyecciones con DTOs en consultas JPQL para reducir consumo de memoria.',
-          'Control de concurrencia optimista mediante la anotación @Version.',
         ],
+        url:
+            'https://aulasciclos2627.castillalamancha.es/mod/resource/view.php?id=71002',
         icono: Icons.schema_outlined,
-      ),
-      Apunte(
-        id: 'a_03',
-        cursoId: 'c_psp',
-        asignaturaCodigo: 'PSP',
-        asignaturaNombre: 'Prog. de Servicios y Procesos',
-        titulo: 'UT3 · Programación Distribuida: Sockets TCP/UDP y TLS 1.3',
-        unidad: 'Unidad 3',
-        formato: 'Markdown / Repo',
-        tamano: '1.9 MB',
-        fechaPublicacion: '07 Dic',
-        resumen:
-            'Patrones cliente-servidor concurrentes, serialización JSON sobre sockets y configuración de KeyStore/TrustStore en la JVM.',
-        puntosClave: [
-          'Diferencias operativas entre ServerSocket bloqueante y canales NIO.',
-          'Dimensionamiento de ThreadPoolExecutor según carga I/O vs CPU.',
-          'Handshake TLS y validación de certificados X.509autofirmados en laboratorio.',
-        ],
-        icono: Icons.lan_outlined,
-      ),
-      Apunte(
-        id: 'a_04',
-        cursoId: 'c_di',
-        asignaturaCodigo: 'DI',
-        asignaturaNombre: 'Desarrollo de Interfaces',
-        titulo: 'UT4 · Psicología del Color en Interfaces Oscuras y Accesibilidad',
-        unidad: 'Unidad 4',
-        formato: 'Slides PDF',
-        tamano: '6.1 MB',
-        fechaPublicacion: '05 Dic',
-        resumen:
-            'Jerarquía por elevación lumínica (#0D0F12 -> #12151A -> #1E222B), micro-interacciones y contraste accesible con acentos neón.',
-        puntosClave: [
-          'Las superficies más cercanas al usuario deben ser ligeramente más claras en Dark Mode.',
-          'Reservar el acento neón (#3EE08F) exclusivamente para CTAs primarios e indicadores.',
-          'Mantener un ratio mínimo 4.5:1 entre texto secundario y fondo.',
-        ],
-        icono: Icons.auto_awesome_mosaic_outlined,
-      ),
-      Apunte(
-        id: 'a_05',
-        cursoId: 'c_sge',
-        asignaturaCodigo: 'SGE',
-        asignaturaNombre: 'Sistemas de Gestión Empresarial',
-        titulo: 'UT2 · Arquitectura MVC y ORM de Odoo 17 con Docker Compose',
-        unidad: 'Unidad 2',
-        formato: 'Guía Laboratorio',
-        tamano: '2.7 MB',
-        fechaPublicacion: '02 Dic',
-        resumen:
-            'Despliegue reproducible de contenedores Odoo + PostgreSQL 16 y ciclo de desarrollo de módulos empresariales.',
-        puntosClave: [
-          'Estructura canónica de __manifest__.py, models/, views/ y security/.',
-          'Campos computados con @api.depends y restricciones @api.constrains.',
-          'Depuración en caliente con --dev=xml,reload en entorno Docker.',
-        ],
-        icono: Icons.terminal_rounded,
       ),
     ];
 
@@ -499,9 +641,9 @@ class AulaVirtualService extends ChangeNotifier {
       MensajeChat(
         id: 'ai_welcome',
         esUsuario: false,
-        hora: '16:15',
+        hora: '18:00',
         texto:
-            '¡Hola! Tu sesión con EducamosCLM está sincronizada. He detectado 4 entregas pendientes en 2º DAM para los próximos días. Estas son las más prioritarias por fecha de cierre:',
+            '¡Hola! Inicia sesión en la pestaña "Aula Web" y pulsa "Sincronizar" para cargar tus asignaturas, apuntes y tareas reales desde el Aula Virtual en SQLite. Mientras tanto, aquí tienes una vista previa:',
         tareasSugeridas: _tareas.where((t) => !t.entregada).take(3).toList(),
       ),
     ];

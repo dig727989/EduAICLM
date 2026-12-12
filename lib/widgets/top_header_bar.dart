@@ -2,17 +2,22 @@ import 'package:flutter/material.dart';
 import '../theme/app_colors.dart';
 
 /// Cabecera superior con avatar circular azul-cian, buscador píldora #0D0F12
-/// e indicador de sesión activa con punto verde neón (#3EE08F).
+/// e indicador dinámico de sesión ("Conectado" con punto verde neón #3EE08F
+/// cuando SessionService ha capturado MoodleSession + sesskey).
 class TopHeaderBar extends StatefulWidget {
   final String searchQuery;
   final ValueChanged<String> onSearchChanged;
+  final bool isSessionConnected;
   final VoidCallback? onAvatarTap;
+  final VoidCallback? onSessionTap;
 
   const TopHeaderBar({
     super.key,
     required this.searchQuery,
     required this.onSearchChanged,
+    required this.isSessionConnected,
     this.onAvatarTap,
+    this.onSessionTap,
   });
 
   @override
@@ -47,6 +52,8 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
 
   @override
   Widget build(BuildContext context) {
+    final conectado = widget.isSessionConnected;
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
       child: Row(
@@ -77,7 +84,7 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
               ),
             ),
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 10),
 
           // Barra de búsqueda tipo píldora en #0D0F12
           Expanded(
@@ -99,10 +106,10 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
                   fontSize: 13.5,
                 ),
                 decoration: InputDecoration(
-                  hintText: 'Buscar asignatura, tarea o apunte...',
+                  hintText: 'Buscar asignatura, tarea...',
                   hintStyle: const TextStyle(
                     color: AppColors.textSecondary,
-                    fontSize: 13,
+                    fontSize: 12.5,
                   ),
                   prefixIcon: const Icon(
                     Icons.search_rounded,
@@ -131,48 +138,71 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
               ),
             ),
           ),
-          const SizedBox(width: 10),
+          const SizedBox(width: 8),
 
-          // Indicador de estado de sesión con punto verde neón (#3EE08F)
+          // Indicador de estado de sesión con punto verde neón (#3EE08F) cuando está conectado
           Tooltip(
-            message: 'Sesión EducamosCLM activa',
-            child: Container(
-              height: 42,
-              padding: const EdgeInsets.symmetric(horizontal: 11),
-              decoration: BoxDecoration(
-                color: AppColors.cardSurface,
+            message: conectado
+                ? 'Sesión EducamosCLM conectada'
+                : 'Pulsa para iniciar sesión en Aula Web',
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: widget.onSessionTap,
                 borderRadius: BorderRadius.circular(AppColors.pillRadius),
-                border: Border.all(color: AppColors.cardBorder, width: 1),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 9,
-                    height: 9,
-                    decoration: BoxDecoration(
-                      color: AppColors.neonMint,
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: AppColors.neonMint.withValues(alpha: 0.65),
-                          blurRadius: 7,
-                          spreadRadius: 1,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 220),
+                  height: 42,
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  decoration: BoxDecoration(
+                    color: AppColors.cardSurface,
+                    borderRadius: BorderRadius.circular(AppColors.pillRadius),
+                    border: Border.all(
+                      color: conectado
+                          ? AppColors.neonMint.withValues(alpha: 0.55)
+                          : AppColors.cardBorder,
+                      width: 1,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 8.5,
+                        height: 8.5,
+                        decoration: BoxDecoration(
+                          color: conectado
+                              ? AppColors.neonMint
+                              : AppColors.textSecondary,
+                          shape: BoxShape.circle,
+                          boxShadow: conectado
+                              ? [
+                                  BoxShadow(
+                                    color: AppColors.neonMint.withValues(
+                                      alpha: 0.7,
+                                    ),
+                                    blurRadius: 7,
+                                    spreadRadius: 1,
+                                  ),
+                                ]
+                              : null,
                         ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        conectado ? 'Conectado' : 'Sin sesión',
+                        style: TextStyle(
+                          color: conectado
+                              ? AppColors.textPrimary
+                              : AppColors.textSecondary,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 6),
-                  const Text(
-                    'CLM',
-                    style: TextStyle(
-                      color: AppColors.textPrimary,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.3,
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
           ),

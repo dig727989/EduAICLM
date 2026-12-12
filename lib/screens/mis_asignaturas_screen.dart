@@ -49,16 +49,23 @@ class _MisAsignaturasScreenState extends State<MisAsignaturasScreen> {
               ? service.totalTareasPendientes
               : pendientesMostradas,
           subtitulo: cursoActivo == null
-              ? '${service.cursos.length} módulos matriculados · 2º DAM'
-              : '${cursoActivo.codigo} · Prof. ${cursoActivo.profesor}',
+              ? '${service.cursos.length} asignaturas ${service.usandoDatosReales ? 'reales en caché SQLite' : 'de muestra · inicia sesión para sincronizar'}'
+              : '${cursoActivo.codigo} · ${cursoActivo.profesor}',
           ultimaSincronizacion: service.ultimaSincronizacion,
           sincronizando: service.sincronizando,
           onSincronizar: () async {
-            await service.sincronizarConEducamos();
+            final res = await service.sincronizarConEducamos();
             if (!context.mounted) return;
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Asignaturas sincronizadas con EducamosCLM.'),
+              SnackBar(
+                content: Text(res.mensaje),
+                action: res.requiereLogin
+                    ? SnackBarAction(
+                        label: 'Aula Web',
+                        textColor: AppColors.neonMint,
+                        onPressed: () => service.cambiarSeccion(3),
+                      )
+                    : null,
               ),
             );
           },
@@ -69,9 +76,11 @@ class _MisAsignaturasScreenState extends State<MisAsignaturasScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text(
-              'Módulos 2º DAM',
-              style: TextStyle(
+            Text(
+              service.usandoDatosReales
+                  ? 'Mis Asignaturas (${service.cursos.length})'
+                  : 'Módulos 2º DAM',
+              style: const TextStyle(
                 color: AppColors.textPrimary,
                 fontSize: 15,
                 fontWeight: FontWeight.w600,
@@ -223,7 +232,7 @@ class _CursoCard extends StatelessWidget {
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
-        width: 195,
+        width: 220,
         padding: const EdgeInsets.all(13),
         decoration: AppTheme.elevatedCardDecoration(highlightNeon: seleccionado),
         child: Column(
@@ -231,34 +240,39 @@ class _CursoCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    gradient: seleccionado ? AppColors.primaryGradient : null,
-                    color: seleccionado ? null : AppColors.sunkenSurface,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        curso.icono,
-                        size: 14,
-                        color: AppColors.textPrimary,
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        curso.codigo,
-                        style: const TextStyle(
+                Flexible(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      gradient: seleccionado ? AppColors.primaryGradient : null,
+                      color: seleccionado ? null : AppColors.sunkenSurface,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          curso.icono,
+                          size: 14,
                           color: AppColors.textPrimary,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            curso.codigo,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppColors.textPrimary,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 const Spacer(),

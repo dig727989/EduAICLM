@@ -1,16 +1,23 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import '../services/aula_virtual_service.dart';
+import '../services/session_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 
 /// Vista 4: "Aula Web"
-/// Contenedor preparado para alojar el navegador integrado (WebView) de EducamosCLM.
+/// Integra el Aula Virtual real (`aulasciclos2627.castillalamancha.es` con SSO
+/// hacia `cerbero.jccm.es`), soporta apertura de enlaces `target="_blank"` en la
+/// misma vista y captura nativamente `MoodleSession` + `sesskey`.
 class AulaWebScreen extends StatefulWidget {
   final AulaVirtualService service;
+  final SessionService sessionService;
 
   const AulaWebScreen({
     super.key,
     required this.service,
+    required this.sessionService,
   });
 
   @override
@@ -18,364 +25,609 @@ class AulaWebScreen extends StatefulWidget {
 }
 
 class _AulaWebScreenState extends State<AulaWebScreen> {
-  bool _cargandoPagina = false;
+  InAppWebViewController? _webViewController;
+  late final TextEditingController _urlController;
+  double _progresoCarga = 0.0;
+  bool _cargandoPagina = true;
+  late String _urlActual;
+  late String _ultimaUrlSolicitadaDesdeServicio;
+  bool _puedeIrAtras = false;
+  bool _puedeIrAdelante = false;
 
-  Future<void> _recargarVistaWeb() async {
-    if (_cargandoPagina) return;
-    setState(() => _cargandoPagina = true);
-    await Future<void>.delayed(const Duration(milliseconds: 650));
+  @override
+  void initState() {
+    super.initState();
+    _urlActual = widget.service.urlAulaWebActiva.isNotEmpty
+        ? widget.service.urlAulaWebActiva
+        : SessionService.aulaVirtualHomeUrl;
+    _ultimaUrlSolicitadaDesdeServicio = _urlActual;
+    _urlController = TextEditingController(text: _urlActual);
+    widget.service.addListener(_sincronizarNavegacionExterna);
+  }
+
+  @override
+  void didUpdateWidget(covariant AulaWebScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.service != widget.service) {
+      oldWidget.service.removeListener(_sincronizarNavegacionExterna);
+      widget.service.addListener(_sincronizarNavegacionExterna);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.service.removeListener(_sincronizarNavegacionExterna);
+    _urlController.dispose();
+    super.dispose();
+  }
+
+  /// Si el usuario pulsa "Ir a entrega" o "Abrir tarea" desde otra pestaña,
+  /// navega en el WebView activo a esa URL del Aula Virtual.
+  void _sincronizarNavegacionExterna() {
+    final nuevaUrl = widget.service.urlAulaWebActiva;
+    if (nuevaUrl != _ultimaUrlSolicitadaDesdeServicio) {
+      _ultimaUrlSolicitadaDesdeServicio = nuevaUrl;
+      _cargarUrl(nuevaUrl);
+    }
+  }
+
+  bool get _soportaWebViewNativo {
+    final bindingName = WidgetsBinding.instance.runtimeType.toString();
+    if (bindingName.contains('Test')) {
+      return false;
+    }
+    if (kIsWeb) return false;
+    return defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.macOS;
+  }
+
+  void _actualizarTextoUrl(String nuevaUrl) {
+    _urlActual = nuevaUrl;
+    if (_urlController.text != nuevaUrl) {
+      _urlController.text = nuevaUrl;
+    }
+  }
+
+  Future<void> _cargarUrl(String rawUrl) async {
+    var destino = rawUrl.trim();
+    if (destino.isEmpty) return;
+    if (!destino.startsWith('http://') && !destino.startsWith('https://')) {
+      destino = 'https://$destino';
+    }
+
+    setState(() {
+      _actualizarTextoUrl(destino);
+      _cargandoPagina = true;
+    });
+
+    await _webViewController?.loadUrl(
+      urlRequest: URLRequest(url: WebUri(destino)),
+    );
+  }
+
+  Future<void> _actualizarEstadoHistorial() async {
+    final controller = _webViewController;
+    if (controller == null || !mounted) return;
+    final atras = await controller.canGoBack();
+    final adelante = await controller.canGoForward();
     if (!mounted) return;
-    setState(() => _cargandoPagina = false);
+    setState(() {
+      _puedeIrAtras = atras;
+      _puedeIrAdelante = adelante;
+    });
+  }
+
+  /// Comprueba si la página cargada pertenece a `aulasciclos2627.castillalamancha.es`
+  /// y extrae nativamente `MoodleSession` + `sesskey` desde `M.cfg.sesskey`.
+  Future<void> _verificarYCapturarSesion(
+    InAppWebViewController controller,
+    WebUri? url,
+  ) async {
+    if (url == null) return;
+
+    final uri = Uri.tryParse(url.toString());
+    if (!SessionService.isAulaCiclosUrl(uri)) {
+      return;
+    }
+
+    final pathLower = uri!.path.toLowerCase();
+    if (pathLower.contains('/login/')) {
+      return;
+    }
+
+    try {
+      final cookieManager = CookieManager.instance();
+      final baseWebUri = WebUri('https://aulasciclos2627.castillalamancha.es');
+
+      List<Cookie> cookies = await cookieManager.getCookies(url: baseWebUri);
+      if (cookies.isEmpty) {
+        cookies = await cookieManager.getCookies(url: url);
+      }
+
+      Cookie? moodleSessionCookie;
+      for (final cookie in cookies) {
+        final valor = cookie.value?.toString() ?? '';
+        if (cookie.name == 'MoodleSession' && valor.isNotEmpty) {
+          moodleSessionCookie = cookie;
+          break;
+        }
+      }
+
+      if (moodleSessionCookie == null) {
+        for (final cookie in cookies) {
+          final valor = cookie.value?.toString() ?? '';
+          if (cookie.name.startsWith('MoodleSession') && valor.isNotEmpty) {
+            moodleSessionCookie = cookie;
+            break;
+          }
+        }
+      }
+
+      if (moodleSessionCookie == null) {
+        return;
+      }
+
+      final moodleSessionValue = moodleSessionCookie.value.toString().trim();
+      if (moodleSessionValue.isEmpty) {
+        return;
+      }
+
+      // 1. Extraer `sesskey` evaluando `M.cfg.sesskey`
+      String? sesskey = await _extraerSesskeyPorJs(controller);
+
+      // 2. Respaldo en código fuente HTML si M.cfg aún no expuso el valor
+      if (sesskey == null || sesskey.isEmpty) {
+        final html = await controller.getHtml();
+        if (html != null && html.isNotEmpty) {
+          sesskey = _extraerSesskeyDesdeHtml(html);
+        }
+      }
+
+      if (sesskey != null && sesskey.isNotEmpty) {
+        final eraConectado = widget.sessionService.isConnected;
+        widget.sessionService.updateSession(
+          moodleSession: moodleSessionValue,
+          sesskey: sesskey,
+          baseUrl: SessionService.aulaVirtualBaseUrl,
+          sourceUrl: url.toString(),
+        );
+
+        if (!eraConectado && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Text(
+                'Sesión de Aula Ciclos conectada. Ya puedes sincronizar tus cursos.',
+              ),
+              action: SnackBarAction(
+                label: 'Sincronizar',
+                textColor: AppColors.neonMint,
+                onPressed: () {
+                  widget.service.cambiarSeccion(1);
+                  widget.service.sincronizarConEducamos();
+                },
+              ),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint(
+        '[EduAICLM][AulaWebScreen] Error comprobando sesión nativa: $e',
+      );
+    }
+  }
+
+  Future<String?> _extraerSesskeyPorJs(
+    InAppWebViewController controller,
+  ) async {
+    final resultado = await controller.evaluateJavascript(
+      source: '''
+        (function() {
+          try {
+            if (document.body && document.body.classList) {
+              if (document.body.classList.contains('notloggedin') ||
+                  document.body.classList.contains('guestuser')) {
+                return '';
+              }
+            }
+            if (window.M && window.M.cfg && window.M.cfg.sesskey) {
+              return String(window.M.cfg.sesskey);
+            }
+          } catch (_) {}
+          return '';
+        })();
+      ''',
+    );
+
+    final texto = resultado?.toString().trim() ?? '';
+    if (texto.isEmpty || texto == 'null') return null;
+    return texto;
+  }
+
+  String? _extraerSesskeyDesdeHtml(String html) {
+    final noAutenticado = RegExp(
+      r'<body[^>]*class="[^"]*\b(notloggedin|guestuser)\b[^"]*"',
+      caseSensitive: false,
+    ).hasMatch(html);
+    if (noAutenticado) return null;
+
+    final patrones = <RegExp>[
+      RegExp(r'"sesskey"\s*:\s*"([A-Za-z0-9]+)"'),
+      RegExp(r'logout\.php\?sesskey=([A-Za-z0-9]+)'),
+      RegExp(r'name="sesskey"\s+value="([A-Za-z0-9]+)"'),
+      RegExp(r'[?&]sesskey=([A-Za-z0-9]+)'),
+    ];
+
+    for (final patron in patrones) {
+      final coincidencia = patron.firstMatch(html);
+      final valor = coincidencia?.group(1)?.trim();
+      if (valor != null && valor.isNotEmpty) {
+        return valor;
+      }
+    }
+    return null;
   }
 
   @override
   Widget build(BuildContext context) {
-    final service = widget.service;
+    return ListenableBuilder(
+      listenable: widget.sessionService,
+      builder: (context, _) {
+        final conectado = widget.sessionService.isConnected;
+        final enAulaCiclos =
+            _urlActual.contains(SessionService.aulaCiclosDomain);
+        final enPortalEducamos =
+            _urlActual.contains('educamosclm.castillalamancha.es');
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Barra de dirección del navegador integrado en #0D0F12 (píldora)
-          Container(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            decoration: AppTheme.sunkenPillDecoration(),
-            child: Row(
-              children: [
-                const Icon(
-                  Icons.lock_rounded,
-                  size: 15,
-                  color: AppColors.neonMint,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    service.urlAulaWebActiva,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: AppColors.textSecondary,
-                      fontSize: 12.5,
-                      fontFamily: 'monospace',
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Barra de navegación y URL editable tipo píldora (#0D0F12)
+              Container(
+                height: 44,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: AppTheme.sunkenPillDecoration(),
+                child: Row(
+                  children: [
+                    IconButton(
+                      onPressed: _puedeIrAtras
+                          ? () => _webViewController?.goBack()
+                          : null,
+                      icon: Icon(
+                        Icons.arrow_back_ios_new_rounded,
+                        size: 16,
+                        color: _puedeIrAtras
+                            ? AppColors.textPrimary
+                            : AppColors.textSecondary.withValues(alpha: 0.35),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Atrás',
                     ),
-                  ),
-                ),
-                IconButton(
-                  onPressed: _recargarVistaWeb,
-                  icon: _cargandoPagina
-                      ? const SizedBox(
-                          width: 15,
-                          height: 15,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: AppColors.neonMint,
-                          ),
-                        )
-                      : const Icon(
-                          Icons.refresh_rounded,
-                          size: 18,
-                          color: AppColors.textPrimary,
+                    IconButton(
+                      onPressed: _puedeIrAdelante
+                          ? () => _webViewController?.goForward()
+                          : null,
+                      icon: Icon(
+                        Icons.arrow_forward_ios_rounded,
+                        size: 16,
+                        color: _puedeIrAdelante
+                            ? AppColors.textPrimary
+                            : AppColors.textSecondary.withValues(alpha: 0.35),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Adelante',
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(
+                      _urlActual.startsWith('https')
+                          ? Icons.lock_rounded
+                          : Icons.language_rounded,
+                      size: 14.5,
+                      color: AppColors.neonMint,
+                    ),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: TextField(
+                        controller: _urlController,
+                        onSubmitted: (valor) {
+                          widget.service.abrirEnAulaWeb(
+                            url: valor,
+                            titulo: 'Navegación manual',
+                          );
+                          _cargarUrl(valor);
+                        },
+                        keyboardType: TextInputType.url,
+                        textInputAction: TextInputAction.go,
+                        style: const TextStyle(
+                          color: AppColors.textSecondary,
+                          fontSize: 12,
+                          fontFamily: 'monospace',
                         ),
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(),
-                  tooltip: 'Recargar Aula Web',
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          // Marcadores rápidos hacia cursos de EducamosCLM
-          SizedBox(
-            height: 34,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              children: [
-                _PortalShortcutChip(
-                  label: 'Área Personal',
-                  isSelected: service.urlAulaWebActiva.endsWith('/my/'),
-                  onTap: () {
-                    service.abrirEnAulaWeb(
-                      url: 'https://aulavirtual.educamosclm.es/my/',
-                      titulo: 'Portal Principal · EducamosCLM',
-                    );
-                    _recargarVistaWeb();
-                  },
-                ),
-                const SizedBox(width: 8),
-                ...service.cursos.map(
-                  (curso) => Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: _PortalShortcutChip(
-                      label: curso.codigo,
-                      isSelected:
-                          service.urlAulaWebActiva == curso.urlAulaVirtual,
-                      onTap: () {
-                        service.abrirEnAulaWeb(
-                          url: curso.urlAulaVirtual,
-                          titulo: '${curso.codigo} · ${curso.nombre}',
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          contentPadding: EdgeInsets.symmetric(vertical: 8),
+                          hintText: 'https://...',
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () {
+                        widget.service.abrirEnAulaWeb(
+                          url: SessionService.aulaVirtualHomeUrl,
+                          titulo: 'Mis Cursos · Aula Ciclos CLM',
                         );
-                        _recargarVistaWeb();
+                        _cargarUrl(SessionService.aulaVirtualHomeUrl);
+                      },
+                      icon: const Icon(
+                        Icons.home_outlined,
+                        size: 18,
+                        color: AppColors.textPrimary,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Inicio Mis Cursos',
+                    ),
+                    IconButton(
+                      onPressed: () {
+                        if (_cargandoPagina) {
+                          _webViewController?.stopLoading();
+                          setState(() => _cargandoPagina = false);
+                        } else {
+                          _webViewController?.reload();
+                        }
+                      },
+                      icon: Icon(
+                        _cargandoPagina
+                            ? Icons.close_rounded
+                            : Icons.refresh_rounded,
+                        size: 18,
+                        color: AppColors.textPrimary,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: _cargandoPagina ? 'Detener' : 'Recargar',
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+
+              // Accesos rápidos: Mis Cursos (Ciclos 26/27) y Portal EducamosCLM
+              SizedBox(
+                height: 34,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  children: [
+                    _QuickPortalChip(
+                      label: 'Mis Cursos (Ciclos)',
+                      icon: Icons.school_outlined,
+                      isSelected: enAulaCiclos,
+                      onTap: () {
+                        widget.service.abrirEnAulaWeb(
+                          url: SessionService.aulaVirtualHomeUrl,
+                          titulo: 'Mis Cursos · Aula Ciclos CLM',
+                        );
+                        _cargarUrl(SessionService.aulaVirtualHomeUrl);
                       },
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    _QuickPortalChip(
+                      label: 'Portal EducamosCLM',
+                      icon: Icons.account_balance_outlined,
+                      isSelected: enPortalEducamos,
+                      onTap: () {
+                        widget.service.abrirEnAulaWeb(
+                          url: SessionService.educamosPortalUrl,
+                          titulo: 'Portal Principal · EducamosCLM',
+                        );
+                        _cargarUrl(SessionService.educamosPortalUrl);
+                      },
+                    ),
+                  ],
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
+              ),
+              const SizedBox(height: 8),
 
-          // Contenedor WebView preparado para EducamosCLM
-          Expanded(
-            child: Container(
-              decoration: AppTheme.elevatedCardDecoration(),
-              clipBehavior: Clip.antiAlias,
-              child: Column(
-                children: [
-                  // Barra de progreso o línea superior azul-cian
-                  if (_cargandoPagina)
-                    const LinearProgressIndicator(
-                      minHeight: 3,
-                      color: AppColors.neonMint,
-                      backgroundColor: AppColors.sunkenSurface,
-                    )
-                  else
+              // Estado de captura de sesión MoodleSession + sesskey
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 9,
+                ),
+                decoration: AppTheme.elevatedCardDecoration(
+                  highlightNeon: conectado,
+                ),
+                child: Row(
+                  children: [
                     Container(
-                      height: 3,
-                      decoration: const BoxDecoration(
-                        gradient: AppColors.primaryGradient,
-                      ),
-                    ),
-
-                  // Cabecera interna simulando el portal integrado
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    decoration: const BoxDecoration(
-                      color: AppColors.sunkenSurface,
-                      border: Border(
-                        bottom: BorderSide(color: AppColors.listDivider),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 30,
-                          height: 30,
-                          decoration: BoxDecoration(
-                            gradient: AppColors.primaryGradient,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: const Icon(
-                            Icons.school_rounded,
-                            color: AppColors.textPrimary,
-                            size: 17,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                service.tituloAulaWebActivo,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: AppColors.textPrimary,
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const Text(
-                                'Sesión SSO JCCM autenticada · Cookie activa',
-                                style: TextStyle(
-                                  color: AppColors.textSecondary,
-                                  fontSize: 11,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AppColors.neonMint.withValues(alpha: 0.14),
-                            borderRadius:
-                                BorderRadius.circular(AppColors.pillRadius),
-                          ),
-                          child: const Text(
-                            'WebView Ready',
-                            style: TextStyle(
-                              color: AppColors.neonMint,
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Viewport listo para alojar WebViewWidget(controller: ...)
-                  Expanded(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const SizedBox(height: 12),
-                          Container(
-                            width: 68,
-                            height: 68,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: AppColors.sunkenSurface,
-                              border: Border.all(
-                                color: AppColors.neonMint,
-                                width: 2,
-                              ),
-                              boxShadow: [
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: conectado
+                            ? AppColors.neonMint
+                            : AppColors.textSecondary,
+                        shape: BoxShape.circle,
+                        boxShadow: conectado
+                            ? [
                                 BoxShadow(
                                   color:
-                                      AppColors.neonMint.withValues(alpha: 0.2),
-                                  blurRadius: 16,
+                                      AppColors.neonMint.withValues(alpha: 0.6),
+                                  blurRadius: 7,
                                 ),
-                              ],
-                            ),
-                            child: const Icon(
-                              Icons.language_rounded,
-                              color: AppColors.textPrimary,
-                              size: 32,
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                          const Text(
-                            'Contenedor Integrado EducamosCLM',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: AppColors.textPrimary,
-                              fontSize: 16.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            'Viewport preparado para renderizar WebViewWidget sobre:\n${service.urlAulaWebActiva}',
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: AppColors.textSecondary,
-                              fontSize: 13,
-                              height: 1.45,
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-                          Container(
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: AppColors.sunkenSurface,
-                              borderRadius:
-                                  BorderRadius.circular(AppColors.cardRadius),
-                              border: Border.all(color: AppColors.cardBorder),
-                            ),
-                            child: const Column(
-                              children: [
-                                _WebFeatureRow(
-                                  icon: Icons.verified_user_outlined,
-                                  title: 'Persistencia de sesión SAML / MoodleSession',
-                                  subtitle:
-                                      'Sincronización automática de entregas y calificaciones',
-                                ),
-                                Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 10),
-                                  child: Divider(
-                                    color: AppColors.listDivider,
-                                    height: 1,
-                                  ),
-                                ),
-                                _WebFeatureRow(
-                                  icon: Icons.upload_file_outlined,
-                                  title: 'Subida directa de prácticas (.zip / Git)',
-                                  subtitle:
-                                      'Compatible con selector nativo de archivos en Android e iOS',
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-                          Wrap(
-                            spacing: 10,
-                            runSpacing: 10,
-                            alignment: WrapAlignment.center,
-                            children: [
-                              ElevatedButton.icon(
-                                onPressed: () async {
-                                  await service.sincronizarConEducamos();
-                                  if (!context.mounted) return;
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                      content: Text(
-                                        'Datos extraídos del Aula Web sincronizados.',
-                                      ),
-                                    ),
-                                  );
-                                },
-                                icon: const Icon(Icons.sync_rounded, size: 17),
-                                label: const Text('Sincronizar'),
-                              ),
-                              OutlinedButton.icon(
-                                onPressed: () => service.cambiarSeccion(2),
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: AppColors.textPrimary,
-                                  side: const BorderSide(
-                                    color: AppColors.cardBorder,
-                                  ),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(
-                                      AppColors.pillRadius,
-                                    ),
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 16,
-                                    vertical: 11,
-                                  ),
-                                ),
-                                icon: const Icon(
-                                  Icons.assignment_turned_in_outlined,
-                                  size: 17,
-                                ),
-                                label: const Text('Abrir tarea en lista'),
-                              ),
-                            ],
-                          ),
-                        ],
+                              ]
+                            : null,
                       ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        conectado
+                            ? 'Sesión activa · sesskey ${widget.sessionService.sesskeyMasked}'
+                            : 'Inicia sesión SSO (Cerbero JCCM) para conectar tu Aula Virtual',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: conectado
+                              ? AppColors.textPrimary
+                              : AppColors.textSecondary,
+                          fontSize: 12,
+                          fontWeight:
+                              conectado ? FontWeight.w600 : FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    if (conectado)
+                      const Icon(
+                        Icons.verified_rounded,
+                        color: AppColors.neonMint,
+                        size: 17,
+                      ),
+                  ],
+                ),
               ),
-            ),
+              const SizedBox(height: 10),
+
+              // Contenedor principal del navegador InAppWebView
+              Expanded(
+                child: Container(
+                  decoration: AppTheme.elevatedCardDecoration(),
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    children: [
+                      if (_soportaWebViewNativo &&
+                          _cargandoPagina &&
+                          _progresoCarga < 1.0)
+                        LinearProgressIndicator(
+                          value: _progresoCarga > 0 ? _progresoCarga : null,
+                          minHeight: 3,
+                          color: AppColors.neonMint,
+                          backgroundColor: AppColors.sunkenSurface,
+                        )
+                      else
+                        Container(
+                          height: 3,
+                          decoration: const BoxDecoration(
+                            gradient: AppColors.primaryGradient,
+                          ),
+                        ),
+                      Expanded(
+                        child: _soportaWebViewNativo
+                            ? InAppWebView(
+                                initialUrlRequest: URLRequest(
+                                  url: WebUri(_urlActual),
+                                ),
+                                initialSettings: InAppWebViewSettings(
+                                  javaScriptEnabled: true,
+                                  domStorageEnabled: true,
+                                  thirdPartyCookiesEnabled: true,
+                                  supportMultipleWindows: true,
+                                  javaScriptCanOpenWindowsAutomatically: true,
+                                  sharedCookiesEnabled: true,
+                                  allowsBackForwardNavigationGestures: true,
+                                  mediaPlaybackRequiresUserGesture: false,
+                                  useOnDownloadStart: true,
+                                ),
+                                onWebViewCreated: (controller) {
+                                  _webViewController = controller;
+                                },
+                                onCreateWindow: (
+                                  controller,
+                                  createWindowAction,
+                                ) async {
+                                  final request = createWindowAction.request;
+                                  debugPrint(
+                                    '[EduAICLM][WebView] Interceptada apertura de nueva ventana (target="_blank"): ${request.url}',
+                                  );
+                                  if (request.url != null) {
+                                    await controller.loadUrl(
+                                      urlRequest: request,
+                                    );
+                                  }
+                                  return false;
+                                },
+                                onLoadStart: (controller, url) {
+                                  if (!mounted) return;
+                                  setState(() {
+                                    _cargandoPagina = true;
+                                    if (url != null) {
+                                      _actualizarTextoUrl(url.toString());
+                                    }
+                                  });
+                                },
+                                onProgressChanged: (controller, progress) {
+                                  if (!mounted) return;
+                                  setState(() {
+                                    _progresoCarga = progress / 100.0;
+                                    if (progress == 100) {
+                                      _cargandoPagina = false;
+                                    }
+                                  });
+                                },
+                                onLoadStop: (controller, url) async {
+                                  if (!mounted) return;
+                                  setState(() {
+                                    _cargandoPagina = false;
+                                    if (url != null) {
+                                      _actualizarTextoUrl(url.toString());
+                                    }
+                                  });
+                                  await _actualizarEstadoHistorial();
+                                  await _verificarYCapturarSesion(
+                                    controller,
+                                    url,
+                                  );
+                                },
+                                onReceivedError: (controller, request, error) {
+                                  debugPrint(
+                                    '[EduAICLM][WebView Error] URL: ${request.url} | '
+                                    'Tipo: ${error.type} | '
+                                    'Descripción: ${error.description} | '
+                                    'MainFrame: ${request.isForMainFrame}',
+                                  );
+                                  if (request.isForMainFrame ?? true) {
+                                    if (!mounted) return;
+                                    setState(() => _cargandoPagina = false);
+                                  }
+                                },
+                                onReceivedHttpError: (
+                                  controller,
+                                  request,
+                                  errorResponse,
+                                ) {
+                                  debugPrint(
+                                    '[EduAICLM][WebView HTTP Error] URL: ${request.url} | '
+                                    'Status: ${errorResponse.statusCode} ${errorResponse.reasonPhrase ?? ''} | '
+                                    'MainFrame: ${request.isForMainFrame}',
+                                  );
+                                },
+                              )
+                            : _FallbackWebViewPreview(url: _urlActual),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
 
-class _PortalShortcutChip extends StatelessWidget {
+class _QuickPortalChip extends StatelessWidget {
   final String label;
+  final IconData icon;
   final bool isSelected;
   final VoidCallback onTap;
 
-  const _PortalShortcutChip({
+  const _QuickPortalChip({
     required this.label,
+    required this.icon,
     required this.isSelected,
     required this.onTap,
   });
@@ -384,9 +636,9 @@ class _PortalShortcutChip extends StatelessWidget {
   Widget build(BuildContext context) {
     return GestureDetector(
       onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        alignment: Alignment.center,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 13),
         decoration: BoxDecoration(
           gradient: isSelected ? AppColors.primaryGradient : null,
           color: isSelected ? null : AppColors.sunkenSurface,
@@ -394,63 +646,76 @@ class _PortalShortcutChip extends StatelessWidget {
           border: isSelected
               ? null
               : Border.all(
-                  color: AppColors.cardBorder.withValues(alpha: 0.7),
+                  color: AppColors.cardBorder.withValues(alpha: 0.75),
                 ),
         ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: isSelected ? AppColors.textPrimary : AppColors.textSecondary,
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-          ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 14.5,
+              color:
+                  isSelected ? AppColors.textPrimary : AppColors.textSecondary,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                color: isSelected
+                    ? AppColors.textPrimary
+                    : AppColors.textSecondary,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
 }
 
-class _WebFeatureRow extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String subtitle;
+/// Vista de respaldo limpia utilizada únicamente en entornos de test sin motor nativo.
+class _FallbackWebViewPreview extends StatelessWidget {
+  final String url;
 
-  const _WebFeatureRow({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-  });
+  const _FallbackWebViewPreview({required this.url});
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Icon(icon, color: AppColors.neonMint, size: 20),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: const TextStyle(
-                  color: AppColors.textPrimary,
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                ),
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.language_rounded,
+              color: AppColors.neonMint,
+              size: 40,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Navegador Aula Ciclos CLM',
+              style: TextStyle(
+                color: AppColors.textPrimary,
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
               ),
-              const SizedBox(height: 2),
-              Text(
-                subtitle,
-                style: const TextStyle(
-                  color: AppColors.textSecondary,
-                  fontSize: 11.5,
-                ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              url,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: AppColors.textSecondary,
+                fontSize: 12.5,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
-      ],
+      ),
     );
   }
 }

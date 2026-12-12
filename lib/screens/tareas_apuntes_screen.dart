@@ -37,15 +37,24 @@ class _TareasApuntesScreenState extends State<TareasApuntesScreen> {
         // Banner superior con degradado azul-cian y botón "Sincronizar"
         ResumenEntregasBanner(
           entregasPendientes: service.totalTareasPendientes,
-          subtitulo: 'Bandeja unificada de entregas y recursos · 2º DAM',
+          subtitulo: service.usandoDatosReales
+              ? 'Datos reales sincronizados en SQLite · ${service.cursos.length} cursos'
+              : 'Bandeja unificada · Inicia sesión y pulsa Sincronizar',
           ultimaSincronizacion: service.ultimaSincronizacion,
           sincronizando: service.sincronizando,
           onSincronizar: () async {
-            await service.sincronizarConEducamos();
+            final res = await service.sincronizarConEducamos();
             if (!context.mounted) return;
             ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Entregas y apuntes actualizados correctamente.'),
+              SnackBar(
+                content: Text(res.mensaje),
+                action: res.requiereLogin
+                    ? SnackBarAction(
+                        label: 'Aula Web',
+                        textColor: AppColors.neonMint,
+                        onPressed: () => service.cambiarSeccion(3),
+                      )
+                    : null,
               ),
             );
           },

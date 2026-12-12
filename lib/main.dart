@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'screens/main_shell_screen.dart';
 import 'services/aula_virtual_service.dart';
+import 'services/session_service.dart';
 import 'theme/app_theme.dart';
 
 void main() {
@@ -10,7 +11,12 @@ void main() {
 
 /// Punto de entrada raíz de la aplicación EduAICLM.
 class EduAiClmApp extends StatefulWidget {
-  const EduAiClmApp({super.key});
+  final SessionService? sessionService;
+
+  const EduAiClmApp({
+    super.key,
+    this.sessionService,
+  });
 
   @override
   State<EduAiClmApp> createState() => _EduAiClmAppState();
@@ -18,11 +24,14 @@ class EduAiClmApp extends StatefulWidget {
 
 class _EduAiClmAppState extends State<EduAiClmApp> {
   late final AulaVirtualService _aulaService;
+  late final SessionService _sessionService;
 
   @override
   void initState() {
     super.initState();
-    _aulaService = AulaVirtualService();
+    _sessionService = widget.sessionService ?? SessionService.instance;
+    _aulaService = AulaVirtualService(sessionService: _sessionService);
+    _aulaService.cargarCacheLocal();
   }
 
   @override
@@ -37,7 +46,10 @@ class _EduAiClmAppState extends State<EduAiClmApp> {
       title: 'EduAICLM',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.darkTheme,
-      home: MainShellScreen(service: _aulaService),
+      home: MainShellScreen(
+        service: _aulaService,
+        sessionService: _sessionService,
+      ),
     );
   }
 }

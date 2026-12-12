@@ -333,19 +333,57 @@ class DetalleAcademicoSheets {
                 ),
               ),
               const SizedBox(height: 18),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: () {
-                    Navigator.of(sheetContext).pop();
-                    service.enviarMensajeIA(
-                      'Hazme un resumen de estudio sobre "${apunte.titulo}"',
-                      cambiarAVistaIA: true,
-                    );
-                  },
-                  icon: const Icon(Icons.auto_awesome_rounded, size: 17),
-                  label: const Text('Preguntar al Asistente IA'),
-                ),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.of(sheetContext).pop();
+                        service.enviarMensajeIA(
+                          'Hazme un resumen de estudio sobre "${apunte.titulo}"',
+                          cambiarAVistaIA: true,
+                        );
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.textPrimary,
+                        side: const BorderSide(color: AppColors.cardBorder),
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                          borderRadius:
+                              BorderRadius.circular(AppColors.pillRadius),
+                        ),
+                      ),
+                      icon: const Icon(Icons.auto_awesome_rounded, size: 17),
+                      label: const Text(
+                        'Consultar IA',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (apunte.url.isNotEmpty) ...[
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.of(sheetContext).pop();
+                          service.abrirEnAulaWeb(
+                            url: apunte.url,
+                            titulo:
+                                '${apunte.asignaturaCodigo} · ${apunte.titulo}',
+                          );
+                        },
+                        icon: const Icon(
+                          Icons.open_in_browser_rounded,
+                          size: 18,
+                        ),
+                        label: const Text('Abrir recurso'),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ],
           ),
