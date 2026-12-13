@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' show Icons;
@@ -24,29 +25,52 @@ class MoodleSyncResult {
   final List<Curso> cursos;
   final List<Tarea> tareas;
   final List<Apunte> apuntes;
+  final Duration duracion;
 
   const MoodleSyncResult({
     required this.cursos,
     required this.tareas,
     required this.apuntes,
+    this.duracion = Duration.zero,
   });
+}
+
+/// Estado emitido en tiempo real durante la sincronización por lotes paralelos.
+class MoodleSyncProgress {
+  final int completados;
+  final int total;
+  final bool finDeLote;
+  final List<Curso> cursos;
+  final Set<String> cursosSincronizadosIds;
+  final List<Tarea> tareasParciales;
+  final List<Apunte> apuntesParciales;
+
+  const MoodleSyncProgress({
+    required this.completados,
+    required this.total,
+    required this.finDeLote,
+    required this.cursos,
+    required this.cursosSincronizadosIds,
+    required this.tareasParciales,
+    required this.apuntesParciales,
+  });
+
+  double? get fraccion => total > 0 ? (completados / total).clamp(0.0, 1.0) : null;
 }
 
 /// Tareas y apuntes extraídos de una fuente concreta (página, tabla o AJAX).
 typedef ExtraccionCurso = ({List<Tarea> tareas, List<Apunte> apuntes});
 
-/// Servicio encargado de extraer asignaturas, tareas y apuntes reales de TODOS
-/// los bloques/temas de cada curso en `https://aulasciclos2627.castillalamancha.es`,
-/// enviando siempre la cabecera `Cookie: MoodleSession=<valor>`.
-///
-/// Fuentes combinadas por curso (deduplicadas por URL exacta):
-/// 1. `/mod/assign/index.php?id=<courseId>`  → todas las tareas, bloque, fecha y estado.
-/// 2. `/course/resources.php?id=<courseId>` → todos los recursos con su bloque.
-/// 3. `/course/view.php?id=<courseId>` + páginas de sección (`section=` / `section.php`).
-/// 4. AJAX `core_courseformat_get_state`     → cualquier módulo restante (incl. `mod/quiz`).
-/// 5. AJAX `core_calendar_get_action_events_by_timesort` → completa fechas que falten.
+/// Servicio optimizado de extracción en paralelo de todos los bloques de Moodle
+/// (`https://aulasciclos2627.castillalamancha.es`) con conexiones keep-alive.
 class MoodleScraperService {
-  /// Límite de páginas de sección descargadas por curso (evita bucles en formatos raros).
+  /// Tamaño del lote de asignaturas procesadas en paralelo con `Future.wait`.
+  static const int tamanoLoteParalelo = 4;
+
+  /// Timeout máximo por cada petición HTTP individual.
+  static const Duration requestTimeout = Duration(seconds: 10);
+
+  /// Límite de páginas de sección descargadas en modo respaldo.
   static const int maxPaginasSeccionPorCurso = 25;
 
   static const Set<String> tiposRecurso = {
@@ -61,7 +85,7 @@ class MoodleScraperService {
 
   final SessionService _sessionService;
   final DatabaseService _databaseService;
-  final http.Client _httpClient;
+  final http.Client? _injectedHttpClient;
 
   MoodleScraperService({
     SessionService? sessionService,
@@ -69,12 +93,13 @@ class MoodleScraperService {
     http.Client? httpClient,
   })  : _sessionService = sessionService ?? SessionService.instance,
         _databaseService = databaseService ?? DatabaseService.instance,
-        _httpClient = httpClient ?? http.Client();
+        _injectedHttpClient = httpClient;
 
   Map<String, String> _buildHeaders({bool isJsonAjax = false}) {
     final moodleSession = _sessionService.moodleSession;
     return {
       'Cookie': 'MoodleSession=$moodleSession',
+      'Connection': 'keep-alive',
       'User-Agent':
           'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36',
       if (isJsonAjax) ...{
@@ -89,91 +114,206 @@ class MoodleScraperService {
   }
 
   // ---------------------------------------------------------------------------
-  // SINCRONIZACIÓN COMPLETA
+  // SINCRONIZACIÓN RÁPIDA EN PARALELO
   // ---------------------------------------------------------------------------
 
-  Future<MoodleSyncResult> sincronizarTodo() async {
+  Future<MoodleSyncResult> sincronizarTodo({
+    void Function(MoodleSyncProgress progress)? onProgress,
+  }) async {
     if (!_sessionService.isConnected) {
       throw const MoodleSessionRequiredException(
         'Inicia sesión primero en "Aula Web" para capturar tu sesión de Moodle.',
       );
     }
 
-    final baseUrl = _sessionService.baseUrl;
-    final sesskey = _sessionService.sesskey!;
+    final stopwatch = Stopwatch()..start();
+    final ownsClient = _injectedHttpClient == null;
+    final client = _injectedHttpClient ?? http.Client();
 
-    debugPrint(
-      '[EduAICLM][MoodleScraper] Iniciando sincronización real contra $baseUrl...',
-    );
+    try {
+      final baseUrl = _sessionService.baseUrl;
+      final sesskey = _sessionService.sesskey!;
 
-    // 1. Cursos matriculados (AJAX Moodle 4.x con respaldo por HTML)
-    var cursos = await _obtenerCursosPorAjax(baseUrl: baseUrl, sesskey: sesskey);
-    if (cursos.isEmpty) {
-      cursos = await _obtenerCursosPorHtml(baseUrl: baseUrl);
+      debugPrint(
+        '[EduAICLM][MoodleScraper] Iniciando sincronización paralela contra $baseUrl...',
+      );
+
+      // 1. Obtener lista de cursos y eventos del calendario en paralelo
+      final resultadosIniciales = await Future.wait<dynamic>([
+        _obtenerCursosIniciales(
+          client: client,
+          baseUrl: baseUrl,
+          sesskey: sesskey,
+        ),
+        _obtenerFechasCalendarioPorAjax(
+          client: client,
+          baseUrl: baseUrl,
+          sesskey: sesskey,
+        ),
+      ]);
+
+      final cursos = resultadosIniciales[0] as List<Curso>;
+      final fechasPorCmid = resultadosIniciales[1] as Map<String, String>;
+
+      final todasLasTareas = <Tarea>[];
+      final todosLosApuntes = <Apunte>[];
+      final cursosSincronizadosIds = <String>{};
+      var completados = 0;
+
+      onProgress?.call(
+        MoodleSyncProgress(
+          completados: 0,
+          total: cursos.length,
+          finDeLote: false,
+          cursos: cursos,
+          cursosSincronizadosIds: Set.unmodifiable(cursosSincronizadosIds),
+          tareasParciales: const [],
+          apuntesParciales: const [],
+        ),
+      );
+
+      // 2. Procesar asignaturas en lotes paralelos de 4 en 4 usando Future.wait
+      for (var inicio = 0;
+          inicio < cursos.length;
+          inicio += tamanoLoteParalelo) {
+        final fin = (inicio + tamanoLoteParalelo < cursos.length)
+            ? inicio + tamanoLoteParalelo
+            : cursos.length;
+        final lote = cursos.sublist(inicio, fin);
+
+        final resultadosLote = await Future.wait(
+          lote.map((curso) async {
+            try {
+              final extraido = await _extraerCursoCompleto(
+                client: client,
+                curso: curso,
+                baseUrl: baseUrl,
+                sesskey: sesskey,
+                fechasPorCmid: fechasPorCmid,
+              );
+
+              final pendientes =
+                  extraido.tareas.where((t) => !t.entregada).length;
+              debugPrint(
+                '[Sync] ${curso.nombre}: ${extraido.tareas.length} tareas '
+                '($pendientes pendientes), ${extraido.apuntes.length} apuntes',
+              );
+
+              completados++;
+              cursosSincronizadosIds.add(curso.id);
+              onProgress?.call(
+                MoodleSyncProgress(
+                  completados: completados,
+                  total: cursos.length,
+                  finDeLote: false,
+                  cursos: cursos,
+                  cursosSincronizadosIds:
+                      Set.unmodifiable(cursosSincronizadosIds),
+                  tareasParciales: const [],
+                  apuntesParciales: const [],
+                ),
+              );
+
+              return extraido;
+            } on MoodleSessionRequiredException {
+              rethrow;
+            } catch (e) {
+              debugPrint(
+                '[EduAICLM][MoodleScraper] Error procesando curso ${curso.id} (${curso.nombre}): $e',
+              );
+              completados++;
+              onProgress?.call(
+                MoodleSyncProgress(
+                  completados: completados,
+                  total: cursos.length,
+                  finDeLote: false,
+                  cursos: cursos,
+                  cursosSincronizadosIds:
+                      Set.unmodifiable(cursosSincronizadosIds),
+                  tareasParciales: const [],
+                  apuntesParciales: const [],
+                ),
+              );
+              return (tareas: const <Tarea>[], apuntes: const <Apunte>[]);
+            }
+          }),
+        );
+
+        for (final ext in resultadosLote) {
+          todasLasTareas.addAll(ext.tareas);
+          todosLosApuntes.addAll(ext.apuntes);
+        }
+
+        // Emitir refresco progresivo de UI al terminar cada lote de 4 cursos
+        onProgress?.call(
+          MoodleSyncProgress(
+            completados: completados,
+            total: cursos.length,
+            finDeLote: true,
+            cursos: cursos,
+            cursosSincronizadosIds: Set.unmodifiable(cursosSincronizadosIds),
+            tareasParciales: deduplicarTareasPorUrl(todasLasTareas),
+            apuntesParciales: deduplicarApuntesPorUrl(todosLosApuntes),
+          ),
+        );
+      }
+
+      // 3. Deduplicación global por URL exacta y escritura batch en SQLite
+      final tareasUnicas = deduplicarTareasPorUrl(todasLasTareas);
+      final apuntesUnicos = deduplicarApuntesPorUrl(todosLosApuntes);
+
+      await _databaseService.guardarSincronizacionCompleta(
+        cursos: cursos,
+        tareas: tareasUnicas,
+        apuntes: apuntesUnicos,
+      );
+
+      stopwatch.stop();
+      final segundos =
+          (stopwatch.elapsedMilliseconds / 1000.0).toStringAsFixed(1);
+      debugPrint('[Sync] Completado en ${segundos}s');
+
+      debugPrint(
+        '[EduAICLM][MoodleScraper] Guardado en SQLite -> '
+        'Cursos: ${cursos.length} | '
+        'Tareas: ${tareasUnicas.length} | '
+        'Apuntes: ${apuntesUnicos.length}',
+      );
+
+      return MoodleSyncResult(
+        cursos: cursos,
+        tareas: tareasUnicas,
+        apuntes: apuntesUnicos,
+        duracion: stopwatch.elapsed,
+      );
+    } finally {
+      if (ownsClient) {
+        client.close();
+      }
     }
+  }
 
-    // 2. Fechas límite del calendario (para completar las que falten)
-    final fechasPorCmid = await _obtenerFechasCalendarioPorAjax(
+  Future<List<Curso>> _obtenerCursosIniciales({
+    required http.Client client,
+    required String baseUrl,
+    required String sesskey,
+  }) async {
+    var cursos = await _obtenerCursosPorAjax(
+      client: client,
       baseUrl: baseUrl,
       sesskey: sesskey,
     );
-
-    // 3. Extracción de TODOS los bloques de cada curso
-    final todasLasTareas = <Tarea>[];
-    final todosLosApuntes = <Apunte>[];
-
-    for (final curso in cursos) {
-      try {
-        final extraido = await _extraerCursoCompleto(
-          curso: curso,
-          baseUrl: baseUrl,
-          sesskey: sesskey,
-          fechasPorCmid: fechasPorCmid,
-        );
-        todasLasTareas.addAll(extraido.tareas);
-        todosLosApuntes.addAll(extraido.apuntes);
-
-        final pendientes = extraido.tareas.where((t) => !t.entregada).length;
-        debugPrint(
-          '[Sync] ${curso.nombre}: ${extraido.tareas.length} tareas '
-          '($pendientes pendientes), ${extraido.apuntes.length} apuntes',
-        );
-      } on MoodleSessionRequiredException {
-        rethrow;
-      } catch (e) {
-        debugPrint(
-          '[EduAICLM][MoodleScraper] Error procesando curso ${curso.id} (${curso.nombre}): $e',
-        );
-      }
+    if (cursos.isEmpty) {
+      cursos = await _obtenerCursosPorHtml(client: client, baseUrl: baseUrl);
     }
-
-    // 4. Deduplicación global por URL exacta antes de guardar en SQLite
-    final tareasUnicas = deduplicarTareasPorUrl(todasLasTareas);
-    final apuntesUnicos = deduplicarApuntesPorUrl(todosLosApuntes);
-
-    await _databaseService.guardarSincronizacionCompleta(
-      cursos: cursos,
-      tareas: tareasUnicas,
-      apuntes: apuntesUnicos,
-    );
-
-    debugPrint(
-      '[EduAICLM][MoodleScraper] Sincronización finalizada y guardada en SQLite -> '
-      'Cursos: ${cursos.length} | '
-      'Tareas: ${tareasUnicas.length} | '
-      'Apuntes: ${apuntesUnicos.length}',
-    );
-
-    return MoodleSyncResult(
-      cursos: cursos,
-      tareas: tareasUnicas,
-      apuntes: apuntesUnicos,
-    );
+    return cursos;
   }
 
-  /// Combina todas las fuentes de un curso. El orden define la prioridad:
-  /// la tabla de tareas manda en estado/fecha y las demás solo rellenan huecos.
+  /// Ejecuta en paralelo `assign/index.php`, `course/resources.php` y
+  /// `core_courseformat_get_state`. Solo recorre páginas `section=N` como
+  /// respaldo cuando un curso devuelve 0 elementos en los endpoints anteriores.
   Future<ExtraccionCurso> _extraerCursoCompleto({
+    required http.Client client,
     required Curso curso,
     required String baseUrl,
     required String sesskey,
@@ -191,9 +331,25 @@ class MoodleScraperService {
       }
     }
 
-    // 1. Índice de tareas de todos los bloques
     final urlIndiceTareas = '$baseUrl/mod/assign/index.php?id=${curso.id}';
-    final htmlTareas = await _descargarHtml(urlIndiceTareas);
+    final urlIndiceRecursos = '$baseUrl/course/resources.php?id=${curso.id}';
+
+    // 1. Lanzar en paralelo los 3 endpoints rápidos del curso (timeout 10s c/u)
+    final respuestasParalelas = await Future.wait<String?>([
+      _descargarHtml(client, urlIndiceTareas),
+      _descargarHtml(client, urlIndiceRecursos),
+      _obtenerEstadoCursoPorAjax(
+        client: client,
+        baseUrl: baseUrl,
+        sesskey: sesskey,
+        courseId: curso.id,
+      ),
+    ]);
+
+    final htmlTareas = respuestasParalelas[0];
+    final htmlRecursos = respuestasParalelas[1];
+    final estadoJson = respuestasParalelas[2];
+
     if (htmlTareas != null) {
       incorporar((
         tareas: parseAssignIndexHtml(
@@ -206,9 +362,6 @@ class MoodleScraperService {
       ));
     }
 
-    // 2. Índice de recursos de todos los bloques
-    final urlIndiceRecursos = '$baseUrl/course/resources.php?id=${curso.id}';
-    final htmlRecursos = await _descargarHtml(urlIndiceRecursos);
     if (htmlRecursos != null) {
       incorporar((
         tareas: const <Tarea>[],
@@ -221,53 +374,65 @@ class MoodleScraperService {
       ));
     }
 
-    // 3. Página del curso y páginas de cada sección
-    final urlCurso = curso.urlAulaVirtual.isNotEmpty
-        ? curso.urlAulaVirtual
-        : '$baseUrl/course/view.php?id=${curso.id}';
-    final htmlCurso = await _descargarHtml(urlCurso);
-    if (htmlCurso != null) {
-      incorporar(parseCourseHtml(
-        htmlCurso,
-        curso: curso,
-        baseUrl: baseUrl,
-        fechasCalendarioPorCmid: fechasPorCmid,
-      ));
-
-      final enlacesSeccion = extraerEnlacesSecciones(
-        htmlCurso,
-        baseUrl: baseUrl,
-        courseId: curso.id,
+    if (estadoJson != null) {
+      incorporar(
+        parseCourseStateJson(estadoJson, curso: curso, baseUrl: baseUrl),
       );
-      final urlCursoNormalizada = normalizarUrl(urlCurso);
-      var descargadas = 0;
-      for (final enlace in enlacesSeccion) {
-        if (descargadas >= maxPaginasSeccionPorCurso) break;
-        if (normalizarUrl(enlace) == urlCursoNormalizada) continue;
-        descargadas++;
-        final htmlSeccion = await _descargarHtml(enlace);
-        if (htmlSeccion != null) {
-          incorporar(parseCourseHtml(
-            htmlSeccion,
+    }
+
+    // 2. Respaldo exclusivo: recorrer view.php + section=N solo si devolvió 0 recursos y tareas
+    if (tareas.isEmpty && apuntes.isEmpty) {
+      final urlCurso = curso.urlAulaVirtual.isNotEmpty
+          ? curso.urlAulaVirtual
+          : '$baseUrl/course/view.php?id=${curso.id}';
+      final htmlCurso = await _descargarHtml(client, urlCurso);
+      if (htmlCurso != null) {
+        incorporar(
+          parseCourseHtml(
+            htmlCurso,
             curso: curso,
             baseUrl: baseUrl,
             fechasCalendarioPorCmid: fechasPorCmid,
-          ));
+          ),
+        );
+
+        final urlCursoNormalizada = normalizarUrl(urlCurso);
+        final enlacesSeccion = extraerEnlacesSecciones(
+          htmlCurso,
+          baseUrl: baseUrl,
+          courseId: curso.id,
+        )
+            .where((e) => normalizarUrl(e) != urlCursoNormalizada)
+            .take(maxPaginasSeccionPorCurso)
+            .toList();
+
+        for (var i = 0; i < enlacesSeccion.length; i += tamanoLoteParalelo) {
+          final sub = enlacesSeccion.sublist(
+            i,
+            (i + tamanoLoteParalelo < enlacesSeccion.length)
+                ? i + tamanoLoteParalelo
+                : enlacesSeccion.length,
+          );
+          final htmlsSecciones = await Future.wait(
+            sub.map((enlace) => _descargarHtml(client, enlace)),
+          );
+          for (final htmlSeccion in htmlsSecciones) {
+            if (htmlSeccion != null) {
+              incorporar(
+                parseCourseHtml(
+                  htmlSeccion,
+                  curso: curso,
+                  baseUrl: baseUrl,
+                  fechasCalendarioPorCmid: fechasPorCmid,
+                ),
+              );
+            }
+          }
         }
       }
     }
 
-    // 4. Estado completo del curso por AJAX (captura módulos que falten, p. ej. quiz)
-    final estadoJson = await _obtenerEstadoCursoPorAjax(
-      baseUrl: baseUrl,
-      sesskey: sesskey,
-      courseId: curso.id,
-    );
-    if (estadoJson != null) {
-      incorporar(parseCourseStateJson(estadoJson, curso: curso, baseUrl: baseUrl));
-    }
-
-    // 5. Completar fechas límite ausentes con el calendario
+    // 3. Completar fechas límite ausentes con el calendario
     final tareasFinales = tareas.values.map((t) {
       if (!_esFechaPlaceholder(t.fechaLimiteTexto)) return t;
       final cmid = _extraerQueryId(t.urlEntrega);
@@ -281,15 +446,17 @@ class MoodleScraperService {
   }
 
   // ---------------------------------------------------------------------------
-  // RED: HTML y AJAX
+  // RED: HTML y AJAX (con timeout de 10s por petición)
   // ---------------------------------------------------------------------------
 
-  Future<String?> _descargarHtml(String url) async {
+  Future<String?> _descargarHtml(http.Client client, String url) async {
     try {
-      final response = await _httpClient.get(
-        Uri.parse(url),
-        headers: _buildHeaders(),
-      );
+      final response = await client
+          .get(
+            Uri.parse(url),
+            headers: _buildHeaders(),
+          )
+          .timeout(requestTimeout);
       _verificarSesionEnRespuestaHttp(response);
       if (response.statusCode != 200) {
         debugPrint(
@@ -306,8 +473,9 @@ class MoodleScraperService {
     }
   }
 
-  /// Llama a `/lib/ajax/service.php?sesskey=<sesskey>` y devuelve `data` del primer resultado.
+  /// Llama a `/lib/ajax/service.php?sesskey=<sesskey>` con timeout de 10s.
   Future<dynamic> _llamarAjax({
+    required http.Client client,
     required String baseUrl,
     required String sesskey,
     required String metodo,
@@ -320,11 +488,13 @@ class MoodleScraperService {
       {'index': 0, 'methodname': metodo, 'args': args},
     ]);
 
-    final response = await _httpClient.post(
-      uri,
-      headers: _buildHeaders(isJsonAjax: true),
-      body: payload,
-    );
+    final response = await client
+        .post(
+          uri,
+          headers: _buildHeaders(isJsonAjax: true),
+          body: payload,
+        )
+        .timeout(requestTimeout);
 
     _verificarEstadoAutenticacionBasico(response);
 
@@ -339,7 +509,6 @@ class MoodleScraperService {
       utf8.decode(response.bodyBytes, allowMalformed: true),
     );
 
-    // Moodle devuelve un objeto (no lista) cuando el sesskey/sesión no es válido
     if (decoded is Map && decoded['errorcode'] != null) {
       _lanzarSiSesionCaducada(decoded, metodo);
       debugPrint('[EduAICLM][MoodleScraper] Aviso AJAX $metodo: $decoded');
@@ -373,6 +542,7 @@ class MoodleScraperService {
 
   /// `core_course_get_enrolled_courses_by_timeline_classification`.
   Future<List<Curso>> _obtenerCursosPorAjax({
+    required http.Client client,
     required String baseUrl,
     required String sesskey,
   }) async {
@@ -381,6 +551,7 @@ class MoodleScraperService {
     for (final clasificacion in const ['all', 'inprogress']) {
       try {
         final data = await _llamarAjax(
+          client: client,
           baseUrl: baseUrl,
           sesskey: sesskey,
           metodo: 'core_course_get_enrolled_courses_by_timeline_classification',
@@ -403,8 +574,9 @@ class MoodleScraperService {
           final id = item['id']?.toString();
           if (id == null || id.isEmpty || id == '1') continue;
 
-          final nombre =
-              _decodificarEntidadesHtml((item['fullname'] ?? 'Asignatura').toString());
+          final nombre = _decodificarEntidadesHtml(
+            (item['fullname'] ?? 'Asignatura').toString(),
+          );
           final shortname =
               _decodificarEntidadesHtml((item['shortname'] ?? '').toString());
           final categoria = _decodificarEntidadesHtml(
@@ -448,9 +620,12 @@ class MoodleScraperService {
   }
 
   /// Respaldo: extrae cursos del HTML estático de `/my/courses.php` o `/my/`.
-  Future<List<Curso>> _obtenerCursosPorHtml({required String baseUrl}) async {
+  Future<List<Curso>> _obtenerCursosPorHtml({
+    required http.Client client,
+    required String baseUrl,
+  }) async {
     for (final ruta in ['$baseUrl/my/courses.php', '$baseUrl/my/']) {
-      final html = await _descargarHtml(ruta);
+      final html = await _descargarHtml(client, ruta);
       if (html == null) continue;
       final cursos = parseDashboardHtml(html, baseUrl: baseUrl);
       if (cursos.isNotEmpty) return cursos;
@@ -459,15 +634,15 @@ class MoodleScraperService {
   }
 
   /// `core_calendar_get_action_events_by_timesort` con `limitnum: 50`.
-  /// Se consulta desde el inicio del curso académico (1 de septiembre) para no
-  /// recortar entregas cercanas ni recién vencidas.
   Future<Map<String, String>> _obtenerFechasCalendarioPorAjax({
+    required http.Client client,
     required String baseUrl,
     required String sesskey,
   }) async {
     final mapaFechas = <String, String>{};
     try {
       final data = await _llamarAjax(
+        client: client,
         baseUrl: baseUrl,
         sesskey: sesskey,
         metodo: 'core_calendar_get_action_events_by_timesort',
@@ -507,20 +682,19 @@ class MoodleScraperService {
       );
     }
 
-    debugPrint(
-      '[EduAICLM][MoodleScraper] Calendario: ${mapaFechas.length} fechas límite obtenidas.',
-    );
     return mapaFechas;
   }
 
   /// `core_courseformat_get_state` (devuelve un JSON serializado como String).
   Future<String?> _obtenerEstadoCursoPorAjax({
+    required http.Client client,
     required String baseUrl,
     required String sesskey,
     required String courseId,
   }) async {
     try {
       final data = await _llamarAjax(
+        client: client,
         baseUrl: baseUrl,
         sesskey: sesskey,
         metodo: 'core_courseformat_get_state',

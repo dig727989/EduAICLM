@@ -122,45 +122,15 @@ REGLAS OBLIGATORIAS:
 
     try {
       final ahora = DateTime.now();
-      final datosSqliteJson = {
-        'asignaturas': cursos
-            .map(
-              (c) => {
-                'id': c.id,
-                'nombre': c.nombre,
-                'url': c.urlAulaVirtual,
-              },
-            )
-            .toList(),
-        'tareas': tareas
-            .map(
-              (t) => {
-                'titulo': t.titulo,
-                'asignatura': t.asignaturaNombre,
-                'bloque': t.bloque,
-                'fecha_limite': t.fechaLimiteTexto,
-                'estado': t.estado,
-                'url': t.urlEntrega,
-              },
-            )
-            .toList(),
-        'apuntes': apuntes
-            .map(
-              (a) => {
-                'titulo': a.titulo,
-                'asignatura': a.asignaturaNombre,
-                'bloque': a.unidad,
-                'tipo': a.tipoRecurso,
-                'url': a.url,
-              },
-            )
-            .toList(),
-      };
+      final contextoCompacto = buildCompactContextJson(
+        ahora: ahora,
+        cursos: cursos,
+        tareas: tareas,
+        apuntes: apuntes,
+      );
 
       final promptUsuario =
-          'Fecha y hora actual del dispositivo: ${ahora.toIso8601String()}\n\n'
-          'Datos reales guardados en SQLite:\n${jsonEncode(datosSqliteJson)}\n\n'
-          'Pregunta del alumno:\n$preguntaAlumno';
+          'Contexto:$contextoCompacto Pregunta:${preguntaAlumno.replaceAll(RegExp(r'\s+'), ' ').trim()}';
 
       final body = jsonEncode({
         'systemInstruction': {
@@ -282,6 +252,77 @@ REGLAS OBLIGATORIAS:
       tareasRelacionadas:
           pendientes.take(4).map(ItemRelacionadoIA.fromTarea).toList(),
     );
+  }
+
+  /// Construye un JSON minificado de una sola línea, sin saltos de línea ni
+  /// campos nulos o vacíos, para minimizar tokens y latencia en Gemini.
+  @visibleForTesting
+  static String buildCompactContextJson({
+    required DateTime ahora,
+    required List<Curso> cursos,
+    required List<Tarea> tareas,
+    required List<Apunte> apuntes,
+  }) {
+    String cleanStr(String? s) =>
+        (s ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+
+    Map<String, dynamic> compactMap(Map<String, dynamic> source) {
+      final out = <String, dynamic>{};
+      source.forEach((key, value) {
+        if (value == null) return;
+        if (value is String) {
+          final limpio = cleanStr(value);
+          if (limpio.isNotEmpty) out[key] = limpio;
+        } else if (value is List) {
+          if (value.isNotEmpty) out[key] = value;
+        } else {
+          out[key] = value;
+        }
+      });
+      return out;
+    }
+
+    final payload = compactMap({
+      'ahora': ahora.toIso8601String(),
+      'asignaturas': cursos
+          .map(
+            (c) => compactMap({
+              'id': c.id,
+              'nombre': c.nombre,
+              'url': c.urlAulaVirtual,
+            }),
+          )
+          .where((m) => m.isNotEmpty)
+          .toList(),
+      'tareas': tareas
+          .map(
+            (t) => compactMap({
+              'titulo': t.titulo,
+              'asignatura': t.asignaturaNombre,
+              'bloque': t.bloque,
+              'fecha_limite':
+                  t.fechaLimiteTexto == 'Sin fecha' ? '' : t.fechaLimiteTexto,
+              'estado': t.estado,
+              'url': t.urlEntrega,
+            }),
+          )
+          .where((m) => m.isNotEmpty)
+          .toList(),
+      'apuntes': apuntes
+          .map(
+            (a) => compactMap({
+              'titulo': a.titulo,
+              'asignatura': a.asignaturaNombre,
+              'bloque': a.unidad,
+              'tipo': a.tipoRecurso,
+              'url': a.url,
+            }),
+          )
+          .where((m) => m.isNotEmpty)
+          .toList(),
+    });
+
+    return jsonEncode(payload);
   }
 
   /// Decodifica la respuesta REST de `generateContent` y valida el esquema JSON exigido.

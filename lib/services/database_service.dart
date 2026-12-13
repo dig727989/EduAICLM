@@ -128,11 +128,11 @@ class DatabaseService {
     if (db == null) return;
 
     await db.transaction((txn) async {
-      await txn.delete('apuntes');
-      await txn.delete('tareas');
-      await txn.delete('cursos');
-
       final batch = txn.batch();
+
+      batch.delete('apuntes');
+      batch.delete('tareas');
+      batch.delete('cursos');
 
       for (final curso in cursos) {
         batch.insert(

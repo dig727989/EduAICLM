@@ -38,6 +38,9 @@ class AulaVirtualService extends ChangeNotifier {
   String _busqueda = '';
   String? _cursoSeleccionadoId;
   bool _sincronizando = false;
+  int _cursosSyncCompletados = 0;
+  int _cursosSyncTotal = 0;
+  String _estadoProgresoSync = '';
   bool _consultandoIA = false;
   bool _usandoDatosReales = false;
   bool _modoPresentacionActivo = false;
@@ -82,6 +85,12 @@ class AulaVirtualService extends ChangeNotifier {
   String get busqueda => _busqueda;
   String? get cursoSeleccionadoId => _cursoSeleccionadoId;
   bool get sincronizando => _sincronizando;
+  int get cursosSyncCompletados => _cursosSyncCompletados;
+  int get cursosSyncTotal => _cursosSyncTotal;
+  String get estadoProgresoSync => _estadoProgresoSync;
+  double? get progresoSincronizacion => _cursosSyncTotal > 0
+      ? (_cursosSyncCompletados / _cursosSyncTotal).clamp(0.0, 1.0)
+      : null;
   bool get consultandoIA => _consultandoIA;
   bool get usandoDatosReales => _usandoDatosReales;
   bool get modoPresentacionActivo => _modoPresentacionActivo;
@@ -263,10 +272,15 @@ class AulaVirtualService extends ChangeNotifier {
     }
 
     _sincronizando = true;
+    _cursosSyncCompletados = 0;
+    _cursosSyncTotal = 0;
+    _estadoProgresoSync = 'Conectando con Aula Virtual...';
     notifyListeners();
 
     try {
-      final resultado = await _scraperService.sincronizarTodo();
+      final resultado = await _scraperService.sincronizarTodo(
+        onProgress: _procesarProgresoEnVivo,
+      );
 
       var cursosFinales = await _databaseService.obtenerCursos();
       var tareasFinales = await _databaseService.obtenerTareas();
@@ -293,6 +307,7 @@ class AulaVirtualService extends ChangeNotifier {
       );
 
       _sincronizando = false;
+      _estadoProgresoSync = '';
       notifyListeners();
 
       return ResultadoSincronizacionUI(
@@ -303,6 +318,7 @@ class AulaVirtualService extends ChangeNotifier {
       );
     } on MoodleSessionRequiredException catch (e) {
       _sincronizando = false;
+      _estadoProgresoSync = '';
       if (_modoPresentacionActivo) {
         await cargarCacheLocal();
         notifyListeners();
@@ -321,6 +337,7 @@ class AulaVirtualService extends ChangeNotifier {
     } catch (e) {
       debugPrint('[EduAICLM][Sincronizar] Error durante la sincronización: $e');
       _sincronizando = false;
+      _estadoProgresoSync = '';
       if (_modoPresentacionActivo) {
         await cargarCacheLocal();
         notifyListeners();
@@ -336,6 +353,42 @@ class AulaVirtualService extends ChangeNotifier {
         mensaje: 'Error al sincronizar con el Aula Virtual: $e',
       );
     }
+  }
+
+  /// Actualiza el contador en vivo ("Sincronizando 3/8 asignaturas...") y
+  /// refresca las listas de la UI de forma progresiva al completarse cada lote.
+  void _procesarProgresoEnVivo(MoodleSyncProgress progress) {
+    _cursosSyncCompletados = progress.completados;
+    _cursosSyncTotal = progress.total;
+    _estadoProgresoSync = progress.total > 0
+        ? 'Sincronizando ${progress.completados}/${progress.total} asignaturas...'
+        : 'Obteniendo lista de asignaturas...';
+
+    if (progress.finDeLote && progress.cursos.isNotEmpty) {
+      _cursos = progress.cursos;
+      _usandoDatosReales = true;
+      _ultimaSincronizacion =
+          '${progress.completados}/${progress.total} sync';
+
+      // Conservar temporalmente elementos previos de asignaturas aún no procesadas
+      final tareasPreviasRestantes = _tareas
+          .where((t) => !progress.cursosSincronizadosIds.contains(t.cursoId))
+          .toList();
+      final apuntesPreviosRestantes = _apuntes
+          .where((a) => !progress.cursosSincronizadosIds.contains(a.cursoId))
+          .toList();
+
+      _tareas = [
+        ...progress.tareasParciales,
+        ...tareasPreviasRestantes,
+      ];
+      _apuntes = [
+        ...progress.apuntesParciales,
+        ...apuntesPreviosRestantes,
+      ];
+    }
+
+    notifyListeners();
   }
 
   void _aplicarDatosSincronizados({

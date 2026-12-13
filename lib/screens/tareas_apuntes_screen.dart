@@ -74,8 +74,8 @@ class _TareasApuntesScreenState extends State<TareasApuntesScreen> {
         ),
         const SizedBox(height: 10),
 
-        // Lista limpia separada por líneas divisorias finas (#262B36) o skeleton al sincronizar
-        if (service.sincronizando)
+        // Mantener visibles los datos actuales de SQLite mientras sincroniza
+        if (service.sincronizando && tareas.isEmpty && apuntes.isEmpty)
           const DarkSyncSkeletonList(itemCount: 5)
         else if (_tabSeleccionada == 0)
           tareas.isEmpty

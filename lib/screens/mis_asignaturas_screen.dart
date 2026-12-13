@@ -104,8 +104,8 @@ class _MisAsignaturasScreenState extends State<MisAsignaturasScreen> {
         ),
         const SizedBox(height: 10),
 
-        // Tarjetas horizontales de asignaturas (o skeleton oscuro mientras sincroniza)
-        if (service.sincronizando)
+        // Mantener visibles las asignaturas actuales durante la sincronización
+        if (service.sincronizando && service.cursos.isEmpty)
           const DarkCourseCardSkeletonRow()
         else
           SizedBox(
@@ -150,8 +150,8 @@ class _MisAsignaturasScreenState extends State<MisAsignaturasScreen> {
         ),
         const SizedBox(height: 10),
 
-        // Lista limpia separada por líneas divisorias finas (#262B36) o skeleton al sincronizar
-        if (service.sincronizando)
+        // Mantener visibles los datos actuales de SQLite durante la sincronización
+        if (service.sincronizando && tareas.isEmpty && apuntes.isEmpty)
           const DarkSyncSkeletonList(itemCount: 4)
         else if (_tabSeleccionada == 0)
           _buildTareasList(context, tareas)

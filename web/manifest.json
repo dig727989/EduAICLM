@@ -1,6 +1,6 @@
 {
-    "name": "edu_ai_clm",
-    "short_name": "edu_ai_clm",
+    "name": "EduAICLM",
+    "short_name": "EduAICLM",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",

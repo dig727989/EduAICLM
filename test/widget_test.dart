@@ -431,8 +431,12 @@ void main() {
         baseUrl: 'https://aulasciclos2627.castillalamancha.es',
       );
 
+      var llamadasSectionCurso305 = 0;
+      var llamadasSectionCurso306 = 0;
+
       final mockClient = MockClient((http.Request req) async {
         expect(req.headers['Cookie'], 'MoodleSession=valid_moodle_cookie');
+        final courseId = req.url.queryParameters['id'] ?? '';
 
         if (req.url.path == '/lib/ajax/service.php') {
           final info = req.url.queryParameters['info'] ?? '';
@@ -452,6 +456,13 @@ void main() {
                           'viewurl':
                               'https://aulasciclos2627.castillalamancha.es/course/view.php?id=305',
                         },
+                        {
+                          'id': 306,
+                          'fullname': 'Acceso a Datos',
+                          'shortname': 'AD',
+                          'viewurl':
+                              'https://aulasciclos2627.castillalamancha.es/course/view.php?id=306',
+                        },
                       ],
                     },
                   },
@@ -461,7 +472,6 @@ void main() {
             );
           }
           if (info == 'core_calendar_get_action_events_by_timesort') {
-            // Completa la fecha límite que faltaba ("-") en id=1003
             return http.Response.bytes(
               utf8.encode(
                 jsonEncode([
@@ -483,10 +493,15 @@ void main() {
             );
           }
           if (info == 'core_courseformat_get_state') {
+            final bodyList = jsonDecode(req.body) as List;
+            final cid =
+                ((bodyList.first as Map)['args'] as Map)['courseid'].toString();
+            // Curso 305 devuelve estado AJAX; curso 306 devuelve vacío para probar respaldo section.php
+            final dataStr = cid == '305' ? stateJson : '{"section":[],"cm":[]}';
             return http.Response.bytes(
               utf8.encode(
                 jsonEncode([
-                  {'error': false, 'data': stateJson},
+                  {'error': false, 'data': dataStr},
                 ]),
               ),
               200,
@@ -495,18 +510,35 @@ void main() {
         }
 
         if (req.url.path == '/mod/assign/index.php') {
-          return http.Response.bytes(utf8.encode(assignIndexHtml), 200);
+          return http.Response.bytes(
+            utf8.encode(
+              courseId == '305'
+                  ? assignIndexHtml
+                  : '<html><body class="loggedin"><script>var M={"cfg":{"sesskey":"abc"}};</script></body></html>',
+            ),
+            200,
+          );
         }
         if (req.url.path == '/course/resources.php') {
-          return http.Response.bytes(utf8.encode(resourcesIndexHtml), 200);
+          return http.Response.bytes(
+            utf8.encode(
+              courseId == '305'
+                  ? resourcesIndexHtml
+                  : '<html><body class="loggedin"><script>var M={"cfg":{"sesskey":"abc"}};</script></body></html>',
+            ),
+            200,
+          );
         }
         if (req.url.path == '/course/view.php') {
+          if (courseId == '305') llamadasSectionCurso305++;
+          if (courseId == '306') llamadasSectionCurso306++;
           return http.Response.bytes(
             utf8.encode(mainCourseOneSectionPerPageHtml),
             200,
           );
         }
         if (req.url.path == '/course/section.php') {
+          llamadasSectionCurso306++;
           return http.Response.bytes(utf8.encode(sectionUt4Html), 200);
         }
 
@@ -518,9 +550,18 @@ void main() {
         httpClient: mockClient,
       );
 
-      final res = await scraper.sincronizarTodo();
+      final eventosProgreso = <MoodleSyncProgress>[];
+      final res = await scraper.sincronizarTodo(
+        onProgress: eventosProgreso.add,
+      );
 
-      expect(res.cursos.length, 1);
+      expect(res.cursos.length, 2);
+      expect(eventosProgreso.any((p) => p.finDeLote), isTrue);
+
+      // Curso 305 ya obtuvo recursos por endpoints rápidos -> NO recorre view.php/section.php
+      expect(llamadasSectionCurso305, 0);
+      // Curso 306 devolvió 0 en endpoints rápidos -> SÍ usa respaldo view.php + section.php
+      expect(llamadasSectionCurso306, greaterThan(0));
 
       // Tareas: 3 de assign/index.php + 1 quiz de core_courseformat_get_state = 4 únicas
       expect(res.tareas.length, 4);
@@ -532,14 +573,14 @@ void main() {
       expect(t1.entregada, isTrue);
       expect(t1.bloque, 'Tema 1');
       expect(t2.entregada, isFalse);
-      expect(t2.bloque, 'Tema 1'); // Heredado de la fila superior del mismo bloque
+      expect(t2.bloque, 'Tema 1');
       expect(t3.entregada, isFalse);
       expect(t3.bloque, 'UT2: Persistencia');
-      expect(t3.fechaLimiteTexto, isNot('Sin fecha')); // Completada por calendario AJAX
+      expect(t3.fechaLimiteTexto, isNot('Sin fecha'));
       expect(tQuiz.bloque, 'UT4: IA Generativa');
       expect(tQuiz.entregada, isFalse);
 
-      // Apuntes: 5 de resources.php + 1 de General + 1 de section.php (UT4) = 7 únicos
+      // Apuntes: 5 de resources.php (curso 305) + 2 de respaldo section.php (curso 306) = 7 únicos
       expect(res.apuntes.length, 7);
       expect(
         res.apuntes.any(
@@ -561,4 +602,37 @@ void main() {
       );
     },
   );
+
+  test('AiAssistantService genera JSON compacto sin saltos de línea ni vacíos', () {
+    final jsonCompacto = AiAssistantService.buildCompactContextJson(
+      ahora: DateTime.utc(2026, 12, 13, 11, 15),
+      cursos: const [
+        Curso(
+          id: '305',
+          codigo: 'PMDM',
+          nombre: 'Prog. Multimedia',
+          urlAulaVirtual: '',
+        ),
+      ],
+      tareas: const [
+        Tarea(
+          id: 't1',
+          cursoId: '305',
+          asignaturaCodigo: 'PMDM',
+          asignaturaNombre: 'Prog. Multimedia',
+          titulo: 'Práctica\nFlutter',
+          fechaLimiteTexto: 'Sin fecha',
+          entregada: false,
+          urlEntrega:
+              'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=1',
+        ),
+      ],
+      apuntes: const [],
+    );
+
+    expect(jsonCompacto.contains('\n'), isFalse);
+    expect(jsonCompacto.contains('"apuntes"'), isFalse);
+    expect(jsonCompacto.contains('"fecha_limite"'), isFalse);
+    expect(jsonCompacto.contains('"url":""'), isFalse);
+  });
 }

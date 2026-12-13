@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../services/aula_virtual_service.dart';
 import '../services/session_service.dart';
 import '../theme/app_colors.dart';
+import '../widgets/live_sync_progress_bar.dart';
 import '../widgets/quick_nav_bar.dart';
 import '../widgets/session_expired_banner.dart';
 import '../widgets/top_header_bar.dart';
@@ -309,13 +310,15 @@ class _MainShellScreenState extends State<MainShellScreen>
         }
 
         final vistas = <Widget>[
-          AsistenteIaScreen(service: widget.service),
-          MisAsignaturasScreen(service: widget.service),
-          TareasApuntesScreen(service: widget.service),
+          RepaintBoundary(child: AsistenteIaScreen(service: widget.service)),
+          RepaintBoundary(child: MisAsignaturasScreen(service: widget.service)),
+          RepaintBoundary(child: TareasApuntesScreen(service: widget.service)),
           _aulaWebMontada
-              ? AulaWebScreen(
-                  service: widget.service,
-                  sessionService: widget.sessionService,
+              ? RepaintBoundary(
+                  child: AulaWebScreen(
+                    service: widget.service,
+                    sessionService: widget.sessionService,
+                  ),
                 )
               : const SizedBox.shrink(),
         ];
@@ -343,6 +346,16 @@ class _MainShellScreenState extends State<MainShellScreen>
                       widget.service.cambiarSeccion(3);
                     }
                   },
+                ),
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 200),
+                  curve: Curves.easeOutCubic,
+                  child: widget.service.sincronizando
+                      ? LiveSyncProgressBar(
+                          statusText: widget.service.estadoProgresoSync,
+                          progress: widget.service.progresoSincronizacion,
+                        )
+                      : const SizedBox.shrink(),
                 ),
                 AnimatedSize(
                   duration: const Duration(milliseconds: 220),
