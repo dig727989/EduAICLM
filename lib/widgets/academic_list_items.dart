@@ -1,19 +1,23 @@
 import 'package:flutter/material.dart';
 import '../models/apunte.dart';
+import '../models/mensaje_chat.dart';
 import '../models/tarea.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 import 'anillo_icono_estado.dart';
 
 /// Fila limpia para lista de tareas separada por líneas divisorias (#262B36).
+/// Al pulsarla navega directamente a su URL en "Aula Web".
 class TareaListTile extends StatelessWidget {
   final Tarea tarea;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   const TareaListTile({
     super.key,
     required this.tarea,
     required this.onTap,
+    this.onLongPress,
   });
 
   @override
@@ -22,6 +26,7 @@ class TareaListTile extends StatelessWidget {
 
     return InkWell(
       onTap: onTap,
+      onLongPress: onLongPress,
       borderRadius: BorderRadius.circular(12),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 4),
@@ -49,7 +54,7 @@ class TareaListTile extends StatelessWidget {
                   ),
                   const SizedBox(height: 3),
                   Text(
-                    '${tarea.asignaturaCodigo} · ${tarea.asignaturaNombre}',
+                    '${tarea.asignaturaCodigo} · ${tarea.bloque} · ${tarea.asignaturaNombre}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -95,20 +100,24 @@ class TareaListTile extends StatelessWidget {
 }
 
 /// Fila limpia para lista de apuntes separada por líneas divisorias (#262B36).
+/// Al pulsarla navega directamente a su URL en "Aula Web".
 class ApunteListTile extends StatelessWidget {
   final Apunte apunte;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   const ApunteListTile({
     super.key,
     required this.apunte,
     required this.onTap,
+    this.onLongPress,
   });
 
   @override
   Widget build(BuildContext context) {
     return InkWell(
       onTap: onTap,
+      onLongPress: onLongPress,
       borderRadius: BorderRadius.circular(12),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 4),
@@ -175,29 +184,25 @@ class ApunteListTile extends StatelessWidget {
   }
 }
 
-/// Tarjeta clicable de tarea mostrada bajo las respuestas del Asistente IA:
-/// anillo verde neón (#3EE08F), título, asignatura, fecha límite a la derecha
-/// y botón píldora verde neón "Ir a entrega" con texto oscuro #0D0F12 en negrita.
+/// Tarjeta clicable mostrada bajo las respuestas del Asistente IA para cada
+/// elemento de `tareas_relacionadas`: anillo verde neón (#3EE08F), textos
+/// blancos/grises y botón píldora verde neón "Ir a entrega" o "Abrir".
 class ChatTaskCard extends StatelessWidget {
-  final Tarea tarea;
-  final VoidCallback onCardTap;
-  final VoidCallback onIrAEntrega;
+  final ItemRelacionadoIA item;
+  final VoidCallback onOpenInWebView;
 
   const ChatTaskCard({
     super.key,
-    required this.tarea,
-    required this.onCardTap,
-    required this.onIrAEntrega,
+    required this.item,
+    required this.onOpenInWebView,
   });
 
   @override
   Widget build(BuildContext context) {
-    final pendiente = !tarea.entregada;
-
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        onTap: onCardTap,
+        onTap: onOpenInWebView,
         borderRadius: BorderRadius.circular(AppColors.cardRadius),
         child: Container(
           padding: const EdgeInsets.all(14),
@@ -209,8 +214,8 @@ class ChatTaskCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   AnilloIconoEstado(
-                    icono: tarea.entregada ? Icons.check_rounded : tarea.icono,
-                    activoOPendiente: pendiente,
+                    icono: item.icono,
+                    activoOPendiente: true,
                     size: 40,
                   ),
                   const SizedBox(width: 12),
@@ -223,7 +228,7 @@ class ChatTaskCard extends StatelessWidget {
                           children: [
                             Expanded(
                               child: Text(
-                                tarea.titulo,
+                                item.titulo,
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -235,7 +240,7 @@ class ChatTaskCard extends StatelessWidget {
                             ),
                             const SizedBox(width: 8),
                             Text(
-                              tarea.fechaLimiteTexto,
+                              item.fechaLimite,
                               style: const TextStyle(
                                 color: AppColors.textSecondary,
                                 fontSize: 11.5,
@@ -246,7 +251,9 @@ class ChatTaskCard extends StatelessWidget {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          '${tarea.asignaturaCodigo} · ${tarea.asignaturaNombre}',
+                          item.bloque.isNotEmpty
+                              ? '${item.asignatura} · ${item.bloque}'
+                              : item.asignatura,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -263,17 +270,22 @@ class ChatTaskCard extends StatelessWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(
-                    tarea.formatoEntrega,
-                    style: const TextStyle(
-                      color: AppColors.textSecondary,
-                      fontSize: 11.5,
+                  Expanded(
+                    child: Text(
+                      item.esTareaEntrega ? 'Entrega Moodle' : 'Recurso Moodle',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 11.5,
+                      ),
                     ),
                   ),
+                  const SizedBox(width: 8),
                   SizedBox(
                     height: 32,
                     child: ElevatedButton.icon(
-                      onPressed: onIrAEntrega,
+                      onPressed: onOpenInWebView,
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppColors.neonMint,
                         foregroundColor: AppColors.onNeonMint,
@@ -285,9 +297,9 @@ class ChatTaskCard extends StatelessWidget {
                         elevation: 0,
                       ),
                       icon: const Icon(Icons.arrow_outward_rounded, size: 15),
-                      label: const Text(
-                        'Ir a entrega',
-                        style: TextStyle(
+                      label: Text(
+                        item.etiquetaBoton,
+                        style: const TextStyle(
                           color: AppColors.onNeonMint,
                           fontSize: 12,
                           fontWeight: FontWeight.w700,

@@ -38,6 +38,27 @@ class Apunte {
 
   String get tipoRecurso => formato;
 
+  /// Devuelve una copia con el bloque/tema actualizado (se usa al fusionar fuentes).
+  Apunte copyWith({String? unidad}) {
+    final nuevaUnidad = unidad ?? this.unidad;
+    return Apunte(
+      id: id,
+      cursoId: cursoId,
+      asignaturaCodigo: asignaturaCodigo,
+      asignaturaNombre: asignaturaNombre,
+      titulo: titulo,
+      unidad: nuevaUnidad,
+      formato: formato,
+      tamano: tamano,
+      fechaPublicacion:
+          fechaPublicacion == this.unidad ? nuevaUnidad : fechaPublicacion,
+      resumen: resumen,
+      puntosClave: puntosClave,
+      url: url,
+      icono: icono,
+    );
+  }
+
   static IconData iconoParaTipo(String tipo) {
     final lower = tipo.toLowerCase();
     if (lower.contains('folder') || lower.contains('carpeta')) {

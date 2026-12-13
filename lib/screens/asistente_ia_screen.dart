@@ -4,12 +4,12 @@ import '../services/aula_virtual_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 import '../widgets/academic_list_items.dart';
-import '../widgets/detalle_academico_sheets.dart';
 
 /// Vista 1: "Asistente IA"
-/// Chat moderno con sugerencias rápidas en píldoras oscuras, tarjetas de respuesta
-/// en #1E222B con tarjetas clicables de tareas debajo y barra inferior #0D0F12
-/// con botón "Enviar" en verde neón (#3EE08F).
+/// Conectada con Gemini (`gemini-3.5-flash-lite`) y la caché SQLite.
+/// Muestra `mensaje` dentro de una tarjeta #1E222B y renderiza debajo
+/// `tareas_relacionadas` como tarjetas clicables que abren directamente su URL
+/// en "Aula Web".
 class AsistenteIaScreen extends StatefulWidget {
   final AulaVirtualService service;
 
@@ -25,25 +25,28 @@ class AsistenteIaScreen extends StatefulWidget {
 class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
   final TextEditingController _inputController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final FocusNode _inputFocusNode = FocusNode();
+  double _ultimoBottomInset = 0.0;
+
+  @override
+  void initState() {
+    super.initState();
+    _inputFocusNode.addListener(() {
+      if (_inputFocusNode.hasFocus) {
+        _desplazarAlFinal();
+      }
+    });
+  }
 
   @override
   void dispose() {
+    _inputFocusNode.dispose();
     _inputController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
-  Future<void> _enviarTexto([String? predefinido]) async {
-    final texto = predefinido ?? _inputController.text;
-    if (texto.trim().isEmpty) return;
-
-    if (predefinido == null) {
-      _inputController.clear();
-    }
-
-    await widget.service.enviarMensajeIA(texto);
-    if (!mounted) return;
-
+  void _desplazarAlFinal() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients) {
         _scrollController.animateTo(
@@ -55,19 +58,46 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
     });
   }
 
+  Future<void> _enviarTexto([String? predefinido]) async {
+    if (widget.service.consultandoIA) return;
+
+    final texto = predefinido ?? _inputController.text;
+    if (texto.trim().isEmpty) return;
+
+    if (predefinido == null) {
+      _inputController.clear();
+    }
+
+    _desplazarAlFinal();
+    await widget.service.enviarMensajeIA(texto);
+    if (!mounted) return;
+    _desplazarAlFinal();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final filtro = widget.service.busqueda.trim().toLowerCase();
-    final mensajes = widget.service.mensajes.where((m) {
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    if (bottomInset > _ultimoBottomInset) {
+      _desplazarAlFinal();
+    }
+    _ultimoBottomInset = bottomInset;
+
+    final service = widget.service;
+    final consultando = service.consultandoIA;
+    final filtro = service.busqueda.trim().toLowerCase();
+
+    final mensajes = service.mensajes.where((m) {
       if (filtro.isEmpty) return true;
       final enTexto = m.texto.toLowerCase().contains(filtro);
-      final enTareas = m.tareasSugeridas.any(
+      final enRelacionadas = m.tareasRelacionadas.any(
         (t) =>
             t.titulo.toLowerCase().contains(filtro) ||
-            t.asignaturaCodigo.toLowerCase().contains(filtro),
+            t.asignatura.toLowerCase().contains(filtro),
       );
-      return enTexto || enTareas;
+      return enTexto || enRelacionadas;
     }).toList();
+
+    final totalElementos = mensajes.length + (consultando ? 1 : 0);
 
     return Column(
       children: [
@@ -82,7 +112,7 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
             itemBuilder: (context, index) {
               final sugerencia = AulaVirtualService.sugerenciasRapidasIA[index];
               return InkWell(
-                onTap: () => _enviarTexto(sugerencia),
+                onTap: consultando ? null : () => _enviarTexto(sugerencia),
                 borderRadius: BorderRadius.circular(AppColors.pillRadius),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -113,9 +143,9 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
         ),
         const SizedBox(height: 10),
 
-        // Historial del chat con respuestas IA y tarjetas de tareas
+        // Historial del chat con respuestas IA y tarjetas clicables
         Expanded(
-          child: mensajes.isEmpty
+          child: totalElementos == 0
               ? const Center(
                   child: Text(
                     'No hay mensajes que coincidan con la búsqueda.',
@@ -124,17 +154,22 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
                 )
               : ListView.separated(
                   controller: _scrollController,
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                  itemCount: mensajes.length,
+                  itemCount: totalElementos,
                   separatorBuilder: (_, __) => const SizedBox(height: 16),
                   itemBuilder: (context, index) {
+                    if (consultando && index == mensajes.length) {
+                      return const _AiTypingCard();
+                    }
                     final msg = mensajes[index];
                     if (msg.esUsuario) {
                       return _UserMessageBubble(mensaje: msg);
                     }
                     return _AiMessageSection(
                       mensaje: msg,
-                      service: widget.service,
+                      service: service,
                     );
                   },
                 ),
@@ -143,8 +178,14 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
         // Barra inferior para escribir: píldora #0D0F12 con botón "Enviar" en #3EE08F
         SafeArea(
           top: false,
+          bottom: bottomInset == 0,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+            padding: EdgeInsets.fromLTRB(
+              16,
+              6,
+              16,
+              bottomInset > 0 ? 8 : 12,
+            ),
             child: Container(
               padding: const EdgeInsets.fromLTRB(16, 5, 6, 5),
               decoration: AppTheme.sunkenPillDecoration(),
@@ -153,6 +194,9 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
                   Expanded(
                     child: TextField(
                       controller: _inputController,
+                      focusNode: _inputFocusNode,
+                      enabled: !consultando,
+                      textInputAction: TextInputAction.send,
                       onSubmitted: (_) => _enviarTexto(),
                       style: const TextStyle(
                         color: AppColors.textPrimary,
@@ -163,6 +207,7 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
                         border: InputBorder.none,
                         enabledBorder: InputBorder.none,
                         focusedBorder: InputBorder.none,
+                        disabledBorder: InputBorder.none,
                         isDense: true,
                         contentPadding: EdgeInsets.symmetric(vertical: 10),
                       ),
@@ -172,10 +217,13 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
                   SizedBox(
                     height: 36,
                     child: ElevatedButton.icon(
-                      onPressed: _enviarTexto,
+                      onPressed: consultando ? null : _enviarTexto,
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppColors.neonMint,
                         foregroundColor: AppColors.onNeonMint,
+                        disabledBackgroundColor:
+                            AppColors.neonMint.withValues(alpha: 0.55),
+                        disabledForegroundColor: AppColors.onNeonMint,
                         padding: const EdgeInsets.symmetric(horizontal: 14),
                         shape: RoundedRectangleBorder(
                           borderRadius:
@@ -183,7 +231,16 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
                         ),
                         elevation: 0,
                       ),
-                      icon: const Icon(Icons.send_rounded, size: 15),
+                      icon: consultando
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppColors.onNeonMint,
+                              ),
+                            )
+                          : const Icon(Icons.send_rounded, size: 15),
                       label: const Text(
                         'Enviar',
                         style: TextStyle(
@@ -200,6 +257,41 @@ class _AsistenteIaScreenState extends State<AsistenteIaScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _AiTypingCard extends StatelessWidget {
+  const _AiTypingCard();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(15),
+      decoration: AppTheme.elevatedCardDecoration(),
+      child: const Row(
+        children: [
+          SizedBox(
+            width: 18,
+            height: 18,
+            child: CircularProgressIndicator(
+              strokeWidth: 2.2,
+              color: AppColors.neonMint,
+            ),
+          ),
+          SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              'Consultando a Gemini con tus datos de SQLite...',
+              style: TextStyle(
+                color: AppColors.textSecondary,
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -285,8 +377,10 @@ class _AiMessageSection extends StatelessWidget {
                       shape: BoxShape.circle,
                       gradient: AppColors.primaryGradient,
                     ),
-                    child: const Icon(
-                      Icons.auto_awesome_rounded,
+                    child: Icon(
+                      mensaje.esError
+                          ? Icons.info_outline_rounded
+                          : Icons.auto_awesome_rounded,
                       color: AppColors.textPrimary,
                       size: 14,
                     ),
@@ -294,7 +388,7 @@ class _AiMessageSection extends StatelessWidget {
                   const SizedBox(width: 9),
                   const Expanded(
                     child: Text(
-                      'Asistente EduAI · 2º DAM',
+                      'Asistente EduAI · Gemini',
                       style: TextStyle(
                         color: AppColors.textPrimary,
                         fontSize: 13,
@@ -324,23 +418,18 @@ class _AiMessageSection extends StatelessWidget {
           ),
         ),
 
-        // Tarjetas clicables de tareas debajo de la respuesta IA
-        if (mensaje.tareasSugeridas.isNotEmpty) ...[
+        // Tarjetas clicables de `tareas_relacionadas` debajo de la respuesta IA
+        if (mensaje.tareasRelacionadas.isNotEmpty) ...[
           const SizedBox(height: 10),
-          ...mensaje.tareasSugeridas.map(
-            (tarea) => Padding(
+          ...mensaje.tareasRelacionadas.map(
+            (item) => Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: ChatTaskCard(
-                tarea: tarea,
-                onCardTap: () => DetalleAcademicoSheets.mostrarDetalleTarea(
-                  context,
-                  tarea: tarea,
-                  service: service,
-                ),
-                onIrAEntrega: () {
+                item: item,
+                onOpenInWebView: () {
                   service.abrirEnAulaWeb(
-                    url: tarea.urlEntrega,
-                    titulo: '${tarea.asignaturaCodigo} · ${tarea.titulo}',
+                    url: item.url,
+                    titulo: '${item.codigoAsignatura} · ${item.titulo}',
                   );
                 },
               ),

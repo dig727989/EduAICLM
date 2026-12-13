@@ -3,9 +3,11 @@ import '../models/apunte.dart';
 import '../models/curso.dart';
 import '../models/tarea.dart';
 import '../services/aula_virtual_service.dart';
+import '../services/session_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_theme.dart';
 import '../widgets/academic_list_items.dart';
+import '../widgets/dark_shimmer_skeleton.dart';
 import '../widgets/detalle_academico_sheets.dart';
 import '../widgets/pill_tab_selector.dart';
 import '../widgets/resumen_entregas_banner.dart';
@@ -102,36 +104,39 @@ class _MisAsignaturasScreenState extends State<MisAsignaturasScreen> {
         ),
         const SizedBox(height: 10),
 
-        // Tarjetas horizontales de asignaturas
-        SizedBox(
-          height: 124,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            itemCount: service.cursos.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 10),
-            itemBuilder: (context, index) {
-              final curso = service.cursos[index];
-              final seleccionado = curso.id == cursoId;
-              final pendientesCurso =
-                  service.tareasPendientesPorCurso(curso.id);
+        // Tarjetas horizontales de asignaturas (o skeleton oscuro mientras sincroniza)
+        if (service.sincronizando)
+          const DarkCourseCardSkeletonRow()
+        else
+          SizedBox(
+            height: 124,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: service.cursos.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              itemBuilder: (context, index) {
+                final curso = service.cursos[index];
+                final seleccionado = curso.id == cursoId;
+                final pendientesCurso =
+                    service.tareasPendientesPorCurso(curso.id);
 
-              return _CursoCard(
-                curso: curso,
-                seleccionado: seleccionado,
-                pendientes: pendientesCurso,
-                onTap: () {
-                  service.seleccionarCurso(seleccionado ? null : curso.id);
-                },
-                onAbrirWeb: () {
-                  service.abrirEnAulaWeb(
-                    url: curso.urlAulaVirtual,
-                    titulo: '${curso.codigo} · ${curso.nombre}',
-                  );
-                },
-              );
-            },
+                return _CursoCard(
+                  curso: curso,
+                  seleccionado: seleccionado,
+                  pendientes: pendientesCurso,
+                  onTap: () {
+                    service.seleccionarCurso(seleccionado ? null : curso.id);
+                  },
+                  onAbrirWeb: () {
+                    service.abrirEnAulaWeb(
+                      url: curso.urlAulaVirtual,
+                      titulo: '${curso.codigo} · ${curso.nombre}',
+                    );
+                  },
+                );
+              },
+            ),
           ),
-        ),
         const SizedBox(height: 18),
 
         // Selector de dos pestañas píldora
@@ -145,8 +150,10 @@ class _MisAsignaturasScreenState extends State<MisAsignaturasScreen> {
         ),
         const SizedBox(height: 10),
 
-        // Lista limpia separada por líneas divisorias finas (#262B36)
-        if (_tabSeleccionada == 0)
+        // Lista limpia separada por líneas divisorias finas (#262B36) o skeleton al sincronizar
+        if (service.sincronizando)
+          const DarkSyncSkeletonList(itemCount: 4)
+        else if (_tabSeleccionada == 0)
           _buildTareasList(context, tareas)
         else
           _buildApuntesList(context, apuntes),
@@ -168,7 +175,11 @@ class _MisAsignaturasScreenState extends State<MisAsignaturasScreen> {
           children: [
             TareaListTile(
               tarea: tarea,
-              onTap: () => DetalleAcademicoSheets.mostrarDetalleTarea(
+              onTap: () => widget.service.abrirEnAulaWeb(
+                url: tarea.urlEntrega,
+                titulo: '${tarea.asignaturaCodigo} · ${tarea.titulo}',
+              ),
+              onLongPress: () => DetalleAcademicoSheets.mostrarDetalleTarea(
                 context,
                 tarea: tarea,
                 service: widget.service,
@@ -196,7 +207,13 @@ class _MisAsignaturasScreenState extends State<MisAsignaturasScreen> {
           children: [
             ApunteListTile(
               apunte: apunte,
-              onTap: () => DetalleAcademicoSheets.mostrarDetalleApunte(
+              onTap: () => widget.service.abrirEnAulaWeb(
+                url: apunte.url.isNotEmpty
+                    ? apunte.url
+                    : SessionService.aulaVirtualHomeUrl,
+                titulo: '${apunte.asignaturaCodigo} · ${apunte.titulo}',
+              ),
+              onLongPress: () => DetalleAcademicoSheets.mostrarDetalleApunte(
                 context,
                 apunte: apunte,
                 service: widget.service,

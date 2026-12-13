@@ -25,6 +25,9 @@ class AppColors {
   static const Color neonMint = Color(0xFF3EE08F);
   static const Color onNeonMint = Color(0xFF0D0F12);
 
+  // Alerta de sesión caducada (Ámbar)
+  static const Color amberWarning = Color(0xFFF59E0B);
+
   // Estados neutros / entregados
   static const Color deliveredRing = Color(0xFF555D6E);
 

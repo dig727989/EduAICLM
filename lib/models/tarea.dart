@@ -1,13 +1,16 @@
 import 'package:flutter/material.dart';
 import 'curso.dart';
 
-/// Modelo que representa una tarea evaluable (`mod/assign`) del Aula Virtual.
+/// Modelo que representa una tarea evaluable (`mod/assign` o `mod/quiz`) del Aula Virtual.
 class Tarea {
   final String id;
   final String cursoId;
   final String asignaturaCodigo;
   final String asignaturaNombre;
   final String titulo;
+
+  /// Bloque o tema de Moodle donde está la tarea (p. ej. "Tema 1", "UT2").
+  final String bloque;
   final String descripcion;
   final String fechaLimiteTexto;
   final bool entregada;
@@ -22,6 +25,7 @@ class Tarea {
     required this.asignaturaCodigo,
     required this.asignaturaNombre,
     required this.titulo,
+    this.bloque = 'General',
     this.descripcion = 'Tarea sincronizada desde el Aula Virtual de Castilla-La Mancha.',
     required this.fechaLimiteTexto,
     required this.entregada,
@@ -33,11 +37,14 @@ class Tarea {
 
   String get estado => entregada ? 'entregada' : 'pendiente';
 
+  bool get esCuestionario => urlEntrega.toLowerCase().contains('/mod/quiz/');
+
   Tarea copyWith({
     bool? entregada,
     double? calificacion,
     String? fechaLimiteTexto,
     String? descripcion,
+    String? bloque,
   }) {
     return Tarea(
       id: id,
@@ -45,6 +52,7 @@ class Tarea {
       asignaturaCodigo: asignaturaCodigo,
       asignaturaNombre: asignaturaNombre,
       titulo: titulo,
+      bloque: bloque ?? this.bloque,
       descripcion: descripcion ?? this.descripcion,
       fechaLimiteTexto: fechaLimiteTexto ?? this.fechaLimiteTexto,
       entregada: entregada ?? this.entregada,
@@ -62,6 +70,7 @@ class Tarea {
       'asignatura': asignaturaNombre,
       'codigo_asignatura': asignaturaCodigo,
       'titulo': titulo,
+      'bloque': bloque,
       'fecha_limite': fechaLimiteTexto,
       'estado': estado,
       'url': urlEntrega,
@@ -79,6 +88,9 @@ class Tarea {
     final esEntregada =
         estadoStr == 'entregada' || estadoStr == 'completada' || estadoStr == 'done';
     final fecha = (map['fecha_limite'] as String?)?.trim();
+    final bloque = (map['bloque'] as String?)?.trim();
+    final url = (map['url'] as String?) ?? '';
+    final esQuiz = url.toLowerCase().contains('/mod/quiz/');
 
     return Tarea(
       id: map['id'].toString(),
@@ -86,14 +98,17 @@ class Tarea {
       asignaturaCodigo: codigo,
       asignaturaNombre: asignatura,
       titulo: (map['titulo'] as String?) ?? 'Tarea',
+      bloque: (bloque != null && bloque.isNotEmpty) ? bloque : 'General',
       descripcion: (map['descripcion'] as String?) ??
           'Abre la tarea en Aula Web para consultar la rúbrica completa o subir tu entrega.',
       fechaLimiteTexto:
-          (fecha != null && fecha.isNotEmpty) ? fecha : 'Ver en Moodle',
+          (fecha != null && fecha.isNotEmpty) ? fecha : 'Sin fecha',
       entregada: esEntregada,
-      formatoEntrega: 'Entrega Moodle (mod/assign)',
-      urlEntrega: (map['url'] as String?) ?? '',
-      icono: Icons.assignment_outlined,
+      formatoEntrega: esQuiz
+          ? 'Cuestionario Moodle (mod/quiz)'
+          : 'Entrega Moodle (mod/assign)',
+      urlEntrega: url,
+      icono: esQuiz ? Icons.quiz_outlined : Icons.assignment_outlined,
     );
   }
 }

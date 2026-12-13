@@ -1,11 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'screens/main_shell_screen.dart';
 import 'services/aula_virtual_service.dart';
 import 'services/session_service.dart';
 import 'theme/app_theme.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  try {
+    await dotenv.load(fileName: ".env");
+  } catch (e) {
+    debugPrint('[EduAICLM] Aviso cargando .env: $e');
+  }
   runApp(const EduAiClmApp());
 }
 
@@ -31,7 +37,7 @@ class _EduAiClmAppState extends State<EduAiClmApp> {
     super.initState();
     _sessionService = widget.sessionService ?? SessionService.instance;
     _aulaService = AulaVirtualService(sessionService: _sessionService);
-    _aulaService.cargarCacheLocal();
+    _aulaService.inicializar();
   }
 
   @override

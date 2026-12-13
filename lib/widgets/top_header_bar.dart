@@ -1,13 +1,17 @@
 import 'package:flutter/material.dart';
+import '../services/session_service.dart';
 import '../theme/app_colors.dart';
 
 /// Cabecera superior con avatar circular azul-cian, buscador píldora #0D0F12
-/// e indicador dinámico de sesión ("Conectado" con punto verde neón #3EE08F
-/// cuando SessionService ha capturado MoodleSession + sesskey).
+/// e indicador dinámico de estado de sesión:
+/// - Conectado: punto verde neón (#3EE08F)
+/// - Sesión caducada: punto y texto en ámbar (#F59E0B)
+/// - Sin sesión: punto gris azulado (#8E95A5)
 class TopHeaderBar extends StatefulWidget {
   final String searchQuery;
   final ValueChanged<String> onSearchChanged;
-  final bool isSessionConnected;
+  final SessionStatus sessionStatus;
+  final bool modoPresentacionActivo;
   final VoidCallback? onAvatarTap;
   final VoidCallback? onSessionTap;
 
@@ -15,7 +19,8 @@ class TopHeaderBar extends StatefulWidget {
     super.key,
     required this.searchQuery,
     required this.onSearchChanged,
-    required this.isSessionConnected,
+    required this.sessionStatus,
+    this.modoPresentacionActivo = false,
     this.onAvatarTap,
     this.onSessionTap,
   });
@@ -52,36 +57,93 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
 
   @override
   Widget build(BuildContext context) {
-    final conectado = widget.isSessionConnected;
+    final status = widget.sessionStatus;
+
+    final Color dotColor;
+    final Color borderColor;
+    final Color textColor;
+    final String statusText;
+    final String tooltipText;
+
+    switch (status) {
+      case SessionStatus.connected:
+        dotColor = AppColors.neonMint;
+        borderColor = AppColors.neonMint.withValues(alpha: 0.55);
+        textColor = AppColors.textPrimary;
+        statusText = 'Conectado';
+        tooltipText = 'Sesión EducamosCLM conectada';
+        break;
+      case SessionStatus.expired:
+        dotColor = AppColors.amberWarning;
+        borderColor = AppColors.amberWarning.withValues(alpha: 0.75);
+        textColor = AppColors.amberWarning;
+        statusText = 'Sesión caducada';
+        tooltipText = 'La sesión ha caducado. Pulsa para reconectar';
+        break;
+      case SessionStatus.disconnected:
+        dotColor = AppColors.textSecondary;
+        borderColor = AppColors.cardBorder;
+        textColor = AppColors.textSecondary;
+        statusText = 'Sin sesión';
+        tooltipText = 'Pulsa para iniciar sesión en Aula Web';
+        break;
+    }
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
       child: Row(
         children: [
-          // Avatar circular con degradado azul-cian
+          // Avatar circular con degradado azul-cian (y pequeño badge si Modo Presentación activo)
           GestureDetector(
             onTap: widget.onAvatarTap,
-            child: Container(
-              width: 42,
-              height: 42,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: AppColors.primaryGradient,
-                boxShadow: [
-                  BoxShadow(
-                    color: AppColors.primaryCyan.withValues(alpha: 0.28),
-                    blurRadius: 10,
-                    offset: const Offset(0, 3),
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: AppColors.primaryGradient,
+                    boxShadow: [
+                      BoxShadow(
+                        color: AppColors.primaryCyan.withValues(alpha: 0.28),
+                        blurRadius: 10,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-              child: const Center(
-                child: Icon(
-                  Icons.person_rounded,
-                  color: AppColors.sunkenSurface,
-                  size: 24,
+                  child: const Center(
+                    child: Icon(
+                      Icons.person_rounded,
+                      color: AppColors.sunkenSurface,
+                      size: 24,
+                    ),
+                  ),
                 ),
-              ),
+                if (widget.modoPresentacionActivo)
+                  Positioned(
+                    bottom: -1,
+                    right: -1,
+                    child: Container(
+                      width: 15,
+                      height: 15,
+                      decoration: BoxDecoration(
+                        color: AppColors.neonMint,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: AppColors.scaffoldBackground,
+                          width: 1.8,
+                        ),
+                      ),
+                      child: const Icon(
+                        Icons.shield_rounded,
+                        size: 9,
+                        color: AppColors.onNeonMint,
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
           const SizedBox(width: 10),
@@ -140,11 +202,9 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
           ),
           const SizedBox(width: 8),
 
-          // Indicador de estado de sesión con punto verde neón (#3EE08F) cuando está conectado
+          // Indicador dinámico de estado de sesión
           Tooltip(
-            message: conectado
-                ? 'Sesión EducamosCLM conectada'
-                : 'Pulsa para iniciar sesión en Aula Web',
+            message: tooltipText,
             child: Material(
               color: Colors.transparent,
               child: InkWell(
@@ -158,9 +218,7 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
                     color: AppColors.cardSurface,
                     borderRadius: BorderRadius.circular(AppColors.pillRadius),
                     border: Border.all(
-                      color: conectado
-                          ? AppColors.neonMint.withValues(alpha: 0.55)
-                          : AppColors.cardBorder,
+                      color: borderColor,
                       width: 1,
                     ),
                   ),
@@ -171,16 +229,12 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
                         width: 8.5,
                         height: 8.5,
                         decoration: BoxDecoration(
-                          color: conectado
-                              ? AppColors.neonMint
-                              : AppColors.textSecondary,
+                          color: dotColor,
                           shape: BoxShape.circle,
-                          boxShadow: conectado
+                          boxShadow: status != SessionStatus.disconnected
                               ? [
                                   BoxShadow(
-                                    color: AppColors.neonMint.withValues(
-                                      alpha: 0.7,
-                                    ),
+                                    color: dotColor.withValues(alpha: 0.7),
                                     blurRadius: 7,
                                     spreadRadius: 1,
                                   ),
@@ -190,11 +244,9 @@ class _TopHeaderBarState extends State<TopHeaderBar> {
                       ),
                       const SizedBox(width: 6),
                       Text(
-                        conectado ? 'Conectado' : 'Sin sesión',
+                        statusText,
                         style: TextStyle(
-                          color: conectado
-                              ? AppColors.textPrimary
-                              : AppColors.textSecondary,
+                          color: textColor,
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
                           letterSpacing: 0.2,

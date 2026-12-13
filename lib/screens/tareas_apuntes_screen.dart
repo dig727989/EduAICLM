@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import '../services/aula_virtual_service.dart';
+import '../services/session_service.dart';
 import '../theme/app_colors.dart';
 import '../widgets/academic_list_items.dart';
+import '../widgets/dark_shimmer_skeleton.dart';
 import '../widgets/detalle_academico_sheets.dart';
 import '../widgets/pill_tab_selector.dart';
 import '../widgets/resumen_entregas_banner.dart';
@@ -72,8 +74,10 @@ class _TareasApuntesScreenState extends State<TareasApuntesScreen> {
         ),
         const SizedBox(height: 10),
 
-        // Lista limpia separada por líneas divisorias finas (#262B36)
-        if (_tabSeleccionada == 0)
+        // Lista limpia separada por líneas divisorias finas (#262B36) o skeleton al sincronizar
+        if (service.sincronizando)
+          const DarkSyncSkeletonList(itemCount: 5)
+        else if (_tabSeleccionada == 0)
           tareas.isEmpty
               ? const Padding(
                   padding: EdgeInsets.symmetric(vertical: 40),
@@ -91,7 +95,12 @@ class _TareasApuntesScreenState extends State<TareasApuntesScreen> {
                       children: [
                         TareaListTile(
                           tarea: tarea,
-                          onTap: () =>
+                          onTap: () => service.abrirEnAulaWeb(
+                            url: tarea.urlEntrega,
+                            titulo:
+                                '${tarea.asignaturaCodigo} · ${tarea.titulo}',
+                          ),
+                          onLongPress: () =>
                               DetalleAcademicoSheets.mostrarDetalleTarea(
                             context,
                             tarea: tarea,
@@ -122,7 +131,14 @@ class _TareasApuntesScreenState extends State<TareasApuntesScreen> {
                       children: [
                         ApunteListTile(
                           apunte: apunte,
-                          onTap: () =>
+                          onTap: () => service.abrirEnAulaWeb(
+                            url: apunte.url.isNotEmpty
+                                ? apunte.url
+                                : SessionService.aulaVirtualHomeUrl,
+                            titulo:
+                                '${apunte.asignaturaCodigo} · ${apunte.titulo}',
+                          ),
+                          onLongPress: () =>
                               DetalleAcademicoSheets.mostrarDetalleApunte(
                             context,
                             apunte: apunte,

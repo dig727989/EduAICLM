@@ -30,7 +30,7 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
   double _progresoCarga = 0.0;
   bool _cargandoPagina = true;
   late String _urlActual;
-  late String _ultimaUrlSolicitadaDesdeServicio;
+  late int _ultimaVersionNavegacion;
   bool _puedeIrAtras = false;
   bool _puedeIrAdelante = false;
 
@@ -40,7 +40,7 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
     _urlActual = widget.service.urlAulaWebActiva.isNotEmpty
         ? widget.service.urlAulaWebActiva
         : SessionService.aulaVirtualHomeUrl;
-    _ultimaUrlSolicitadaDesdeServicio = _urlActual;
+    _ultimaVersionNavegacion = widget.service.navegacionWebVersion;
     _urlController = TextEditingController(text: _urlActual);
     widget.service.addListener(_sincronizarNavegacionExterna);
   }
@@ -61,12 +61,13 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
     super.dispose();
   }
 
-  /// Si el usuario pulsa "Ir a entrega" o "Abrir tarea" desde otra pestaña,
-  /// navega en el WebView activo a esa URL del Aula Virtual.
+  /// Al pulsar cualquier tarjeta del chat o fila de asignaturas/tareas/apuntes,
+  /// carga directamente esa URL exacta en el InAppWebViewController activo.
   void _sincronizarNavegacionExterna() {
+    final versionActual = widget.service.navegacionWebVersion;
     final nuevaUrl = widget.service.urlAulaWebActiva;
-    if (nuevaUrl != _ultimaUrlSolicitadaDesdeServicio) {
-      _ultimaUrlSolicitadaDesdeServicio = nuevaUrl;
+    if (versionActual != _ultimaVersionNavegacion && nuevaUrl.isNotEmpty) {
+      _ultimaVersionNavegacion = versionActual;
       _cargarUrl(nuevaUrl);
     }
   }
@@ -127,12 +128,22 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
     if (url == null) return;
 
     final uri = Uri.tryParse(url.toString());
+    if (SessionService.isCerberoSsoUrl(uri)) {
+      widget.sessionService.markSessionExpired(
+        reason: 'Redirección SSO a Cerbero JCCM (${url.toString()})',
+      );
+      return;
+    }
+
     if (!SessionService.isAulaCiclosUrl(uri)) {
       return;
     }
 
     final pathLower = uri!.path.toLowerCase();
     if (pathLower.contains('/login/')) {
+      widget.sessionService.markSessionExpired(
+        reason: 'Formulario de login en Aula Ciclos',
+      );
       return;
     }
 
@@ -275,6 +286,7 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
       listenable: widget.sessionService,
       builder: (context, _) {
         final conectado = widget.sessionService.isConnected;
+        final caducada = widget.sessionService.isExpired;
         final enAulaCiclos =
             _urlActual.contains(SessionService.aulaCiclosDomain);
         final enPortalEducamos =
@@ -449,13 +461,17 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
                       decoration: BoxDecoration(
                         color: conectado
                             ? AppColors.neonMint
-                            : AppColors.textSecondary,
+                            : (caducada
+                                ? AppColors.amberWarning
+                                : AppColors.textSecondary),
                         shape: BoxShape.circle,
-                        boxShadow: conectado
+                        boxShadow: (conectado || caducada)
                             ? [
                                 BoxShadow(
-                                  color:
-                                      AppColors.neonMint.withValues(alpha: 0.6),
+                                  color: (conectado
+                                          ? AppColors.neonMint
+                                          : AppColors.amberWarning)
+                                      .withValues(alpha: 0.6),
                                   blurRadius: 7,
                                 ),
                               ]
@@ -467,16 +483,21 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
                       child: Text(
                         conectado
                             ? 'Sesión activa · sesskey ${widget.sessionService.sesskeyMasked}'
-                            : 'Inicia sesión SSO (Cerbero JCCM) para conectar tu Aula Virtual',
+                            : (caducada
+                                ? 'Sesión caducada · Completa el acceso SSO en Cerbero JCCM'
+                                : 'Inicia sesión SSO (Cerbero JCCM) para conectar tu Aula Virtual'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: conectado
                               ? AppColors.textPrimary
-                              : AppColors.textSecondary,
+                              : (caducada
+                                  ? AppColors.amberWarning
+                                  : AppColors.textSecondary),
                           fontSize: 12,
-                          fontWeight:
-                              conectado ? FontWeight.w600 : FontWeight.w500,
+                          fontWeight: (conectado || caducada)
+                              ? FontWeight.w600
+                              : FontWeight.w500,
                         ),
                       ),
                     ),
@@ -533,6 +554,12 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
                                 ),
                                 onWebViewCreated: (controller) {
                                   _webViewController = controller;
+                                  final pendiente =
+                                      widget.service.urlAulaWebActiva;
+                                  if (pendiente.isNotEmpty &&
+                                      pendiente != _urlActual) {
+                                    _cargarUrl(pendiente);
+                                  }
                                 },
                                 onCreateWindow: (
                                   controller,
@@ -551,6 +578,15 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
                                 },
                                 onLoadStart: (controller, url) {
                                   if (!mounted) return;
+                                  final uri = url != null
+                                      ? Uri.tryParse(url.toString())
+                                      : null;
+                                  if (SessionService.isCerberoSsoUrl(uri)) {
+                                    widget.sessionService.markSessionExpired(
+                                      reason:
+                                          'Redirección en curso a Cerbero JCCM',
+                                    );
+                                  }
                                   setState(() {
                                     _cargandoPagina = true;
                                     if (url != null) {
@@ -603,6 +639,18 @@ class _AulaWebScreenState extends State<AulaWebScreen> {
                                     'Status: ${errorResponse.statusCode} ${errorResponse.reasonPhrase ?? ''} | '
                                     'MainFrame: ${request.isForMainFrame}',
                                   );
+                                  final code = errorResponse.statusCode ?? 0;
+                                  final reqUri = Uri.tryParse(
+                                    request.url.toString(),
+                                  );
+                                  if ((request.isForMainFrame ?? true) &&
+                                      (code == 401 || code == 403) &&
+                                      SessionService.isAulaCiclosUrl(reqUri)) {
+                                    widget.sessionService.markSessionExpired(
+                                      reason:
+                                          'HTTP $code en ${request.url}',
+                                    );
+                                  }
                                 },
                               )
                             : _FallbackWebViewPreview(url: _urlActual),

@@ -56,7 +56,7 @@ class DetalleAcademicoSheets {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '${tarea.asignaturaCodigo} · ${tarea.asignaturaNombre}',
+                          '${tarea.asignaturaCodigo} · ${tarea.bloque} · ${tarea.asignaturaNombre}',
                           style: const TextStyle(
                             color: AppColors.neonMint,
                             fontSize: 12,

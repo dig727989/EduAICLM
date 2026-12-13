@@ -16,9 +16,11 @@ class DatabaseService {
   DatabaseService._internal();
 
   static const String _dbName = 'edu_ai_clm_cache.db';
-  static const int _dbVersion = 1;
+  /// v2: añade la columna `bloque` (tema/bloque de Moodle) a la tabla `tareas`.
+  static const int _dbVersion = 2;
 
   Database? _database;
+  bool modoPresentacionActivo = false;
 
   bool get _esEntornoSinPluginNativo {
     if (kIsWeb) return true;
@@ -36,6 +38,7 @@ class DatabaseService {
         fullPath,
         version: _dbVersion,
         onCreate: _crearTablas,
+        onUpgrade: _migrarTablas,
       );
       return _database;
     } catch (e) {
@@ -65,6 +68,7 @@ class DatabaseService {
         asignatura TEXT NOT NULL,
         codigo_asignatura TEXT,
         titulo TEXT NOT NULL,
+        bloque TEXT,
         fecha_limite TEXT,
         estado TEXT NOT NULL,
         url TEXT NOT NULL,
@@ -86,12 +90,40 @@ class DatabaseService {
     ''');
   }
 
+  /// Migración no destructiva: conserva la caché existente (Modo Presentación).
+  Future<void> _migrarTablas(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      await db.execute('ALTER TABLE tareas ADD COLUMN bloque TEXT');
+      debugPrint('[EduAICLM][DatabaseService] Migración SQLite v2: columna tareas.bloque añadida.');
+    }
+  }
+
   /// Reemplaza de forma atómica toda la caché sincronizada en una única transacción.
+  /// Si el Modo Presentación está activo, bloquea cualquier borrado o sobrescritura
+  /// destructiva de la caché SQLite existente.
   Future<void> guardarSincronizacionCompleta({
     required List<Curso> cursos,
     required List<Tarea> tareas,
     required List<Apunte> apuntes,
   }) async {
+    if (modoPresentacionActivo) {
+      final hayCache = await tieneDatosCacheados();
+      if (hayCache || cursos.isEmpty) {
+        debugPrint(
+          '[EduAICLM][DatabaseService] Modo Presentación activo: '
+          'bloqueado borrado/sobrescritura de caché SQLite.',
+        );
+        return;
+      }
+    }
+
+    if (cursos.isEmpty) {
+      debugPrint(
+        '[EduAICLM][DatabaseService] Lista de cursos vacía; se conserva la caché actual.',
+      );
+      return;
+    }
+
     final db = await database;
     if (db == null) return;
 
@@ -162,6 +194,24 @@ class DatabaseService {
     if (db == null) return const [];
     final rows = await db.query('apuntes');
     return rows.map(Apunte.fromSqlMap).toList();
+  }
+
+  /// Limpia la caché SQLite salvo que el Modo Presentación esté activado.
+  Future<bool> limpiarCache() async {
+    if (modoPresentacionActivo) {
+      debugPrint(
+        '[EduAICLM][DatabaseService] Borrado bloqueado por Modo Presentación.',
+      );
+      return false;
+    }
+    final db = await database;
+    if (db == null) return false;
+    await db.transaction((txn) async {
+      await txn.delete('apuntes');
+      await txn.delete('tareas');
+      await txn.delete('cursos');
+    });
+    return true;
   }
 
   Future<bool> tieneDatosCacheados() async {

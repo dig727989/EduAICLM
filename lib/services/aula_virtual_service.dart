@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/apunte.dart';
 import '../models/curso.dart';
 import '../models/mensaje_chat.dart';
 import '../models/tarea.dart';
+import 'ai_assistant_service.dart';
 import 'database_service.dart';
 import 'moodle_scraper_service.dart';
 import 'session_service.dart';
@@ -22,21 +24,28 @@ class ResultadoSincronizacionUI {
 
 /// Servicio central de datos y estado reactivo del Aula Virtual.
 /// Gestiona la carga desde caché SQLite, la extracción real mediante
-/// `MoodleScraperService` y el motor contextual del Asistente IA.
+/// `MoodleScraperService` y las consultas a Gemini mediante `AiAssistantService`.
 class AulaVirtualService extends ChangeNotifier {
   final SessionService _sessionService;
   final DatabaseService _databaseService;
   late final MoodleScraperService _scraperService;
+  late final AiAssistantService _aiAssistantService;
+
+  static const String prefKeyModoPresentacion =
+      'modo_presentacion_cache_local';
 
   int _seccionActiva = 0; // 0: IA, 1: Asignaturas, 2: Tareas y Apuntes, 3: Aula Web
   String _busqueda = '';
   String? _cursoSeleccionadoId;
   bool _sincronizando = false;
+  bool _consultandoIA = false;
   bool _usandoDatosReales = false;
+  bool _modoPresentacionActivo = false;
   String _ultimaSincronizacion = 'Datos de muestra';
   String _urlAulaWebActiva =
       'https://aulasciclos2627.castillalamancha.es/my/courses.php';
   String _tituloAulaWebActivo = 'Mis Cursos · Aula Ciclos CLM';
+  int _navegacionWebVersion = 0;
 
   late List<Curso> _cursos;
   late List<Tarea> _tareas;
@@ -45,9 +54,9 @@ class AulaVirtualService extends ChangeNotifier {
 
   static const List<String> sugerenciasRapidasIA = [
     '¿Qué entregas tengo pendientes?',
-    'Resumen de mis asignaturas',
-    'Planificar estudio de hoy',
-    '¿Qué apuntes tengo disponibles?',
+    '¿Qué vence más pronto?',
+    'Muéstrame mis apuntes disponibles',
+    'Planifica mi estudio de hoy',
     '¿Qué tareas ya he entregado?',
   ];
 
@@ -55,6 +64,7 @@ class AulaVirtualService extends ChangeNotifier {
     SessionService? sessionService,
     DatabaseService? databaseService,
     MoodleScraperService? scraperService,
+    AiAssistantService? aiAssistantService,
   })  : _sessionService = sessionService ?? SessionService.instance,
         _databaseService = databaseService ?? DatabaseService.instance {
     _scraperService = scraperService ??
@@ -62,6 +72,8 @@ class AulaVirtualService extends ChangeNotifier {
           sessionService: _sessionService,
           databaseService: _databaseService,
         );
+    _aiAssistantService = aiAssistantService ??
+        AiAssistantService(databaseService: _databaseService);
     _inicializarDatosMock();
   }
 
@@ -70,10 +82,14 @@ class AulaVirtualService extends ChangeNotifier {
   String get busqueda => _busqueda;
   String? get cursoSeleccionadoId => _cursoSeleccionadoId;
   bool get sincronizando => _sincronizando;
+  bool get consultandoIA => _consultandoIA;
   bool get usandoDatosReales => _usandoDatosReales;
+  bool get modoPresentacionActivo => _modoPresentacionActivo;
   String get ultimaSincronizacion => _ultimaSincronizacion;
   String get urlAulaWebActiva => _urlAulaWebActiva;
   String get tituloAulaWebActivo => _tituloAulaWebActivo;
+  int get navegacionWebVersion => _navegacionWebVersion;
+  bool get tieneGeminiApiKey => _aiAssistantService.tieneApiKey;
 
   List<Curso> get cursos => List.unmodifiable(_cursos);
   List<MensajeChat> get mensajes => List.unmodifiable(_mensajes);
@@ -90,6 +106,44 @@ class AulaVirtualService extends ChangeNotifier {
       if (c.id == id) return c;
     }
     return null;
+  }
+
+  /// Inicializa las preferencias locales (Modo Presentación) y carga la caché SQLite.
+  Future<void> inicializar() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final guardado = prefs.getBool(prefKeyModoPresentacion) ?? false;
+      _modoPresentacionActivo = guardado;
+      _databaseService.modoPresentacionActivo = guardado;
+      notifyListeners();
+    } catch (e) {
+      debugPrint(
+        '[EduAICLM][AulaVirtualService] Aviso leyendo preferencias locales: $e',
+      );
+    }
+    await cargarCacheLocal();
+  }
+
+  /// Activa o desactiva el "Modo Presentación (mantener caché local)" y lo
+  /// persiste en preferencias locales, blindando SQLite ante fallos de red/sesión.
+  Future<void> cambiarModoPresentacion(bool activo) async {
+    if (_modoPresentacionActivo == activo) return;
+    _modoPresentacionActivo = activo;
+    _databaseService.modoPresentacionActivo = activo;
+    notifyListeners();
+
+    debugPrint(
+      '[EduAICLM][ModoPresentacion] Modo Presentación ${activo ? 'ACTIVADO' : 'DESACTIVADO'}',
+    );
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(prefKeyModoPresentacion, activo);
+    } catch (e) {
+      debugPrint(
+        '[EduAICLM][AulaVirtualService] Error guardando preferencia Modo Presentación: $e',
+      );
+    }
   }
 
   /// Carga al arranque los cursos, tareas y apuntes persistidos en SQLite si existen.
@@ -117,7 +171,9 @@ class AulaVirtualService extends ChangeNotifier {
         );
       }
     } catch (e) {
-      debugPrint('[EduAICLM][AulaVirtualService] Error leyendo caché SQLite: $e');
+      debugPrint(
+        '[EduAICLM][AulaVirtualService] Error leyendo caché SQLite: $e',
+      );
     }
   }
 
@@ -128,6 +184,7 @@ class AulaVirtualService extends ChangeNotifier {
       final coincideCurso = cursoId == null || t.cursoId == cursoId;
       final coincideBusqueda = q.isEmpty ||
           t.titulo.toLowerCase().contains(q) ||
+          t.bloque.toLowerCase().contains(q) ||
           t.asignaturaNombre.toLowerCase().contains(q) ||
           t.asignaturaCodigo.toLowerCase().contains(q) ||
           t.descripcion.toLowerCase().contains(q);
@@ -167,11 +224,14 @@ class AulaVirtualService extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Navega a la pestaña de Aula Web precargando el recurso seleccionado.
+  /// Cambia automáticamente a la pestaña "Aula Web" y ordena al WebView cargar `url`.
   void abrirEnAulaWeb({required String url, required String titulo}) {
-    _urlAulaWebActiva = url;
+    final limpia = url.trim();
+    if (limpia.isEmpty) return;
+    _urlAulaWebActiva = limpia;
     _tituloAulaWebActivo = titulo;
     _seccionActiva = 3;
+    _navegacionWebVersion++;
     notifyListeners();
   }
 
@@ -186,6 +246,14 @@ class AulaVirtualService extends ChangeNotifier {
     }
 
     if (!_sessionService.isConnected) {
+      if (_modoPresentacionActivo) {
+        await cargarCacheLocal();
+        return ResultadoSincronizacionUI(
+          exito: true,
+          mensaje:
+              'Modo Presentación activo: respondiendo al instante con caché local (${_cursos.length} cursos).',
+        );
+      }
       return const ResultadoSincronizacionUI(
         exito: false,
         requiereLogin: true,
@@ -200,7 +268,6 @@ class AulaVirtualService extends ChangeNotifier {
     try {
       final resultado = await _scraperService.sincronizarTodo();
 
-      // Recargar desde SQLite para verificar persistencia (con respaldo en memoria)
       var cursosFinales = await _databaseService.obtenerCursos();
       var tareasFinales = await _databaseService.obtenerTareas();
       var apuntesFinales = await _databaseService.obtenerApuntes();
@@ -236,6 +303,15 @@ class AulaVirtualService extends ChangeNotifier {
       );
     } on MoodleSessionRequiredException catch (e) {
       _sincronizando = false;
+      if (_modoPresentacionActivo) {
+        await cargarCacheLocal();
+        notifyListeners();
+        return ResultadoSincronizacionUI(
+          exito: true,
+          mensaje:
+              'Sesión caducada · Modo Presentación mantiene intacta tu caché SQLite (${_cursos.length} cursos).',
+        );
+      }
       notifyListeners();
       return ResultadoSincronizacionUI(
         exito: false,
@@ -245,6 +321,15 @@ class AulaVirtualService extends ChangeNotifier {
     } catch (e) {
       debugPrint('[EduAICLM][Sincronizar] Error durante la sincronización: $e');
       _sincronizando = false;
+      if (_modoPresentacionActivo) {
+        await cargarCacheLocal();
+        notifyListeners();
+        return ResultadoSincronizacionUI(
+          exito: true,
+          mensaje:
+              'Sin red · Modo Presentación mantiene intactos tus datos en SQLite (${_cursos.length} cursos).',
+        );
+      }
       notifyListeners();
       return ResultadoSincronizacionUI(
         exito: false,
@@ -275,15 +360,21 @@ class AulaVirtualService extends ChangeNotifier {
     final horaActual =
         '${ahora.hour.toString().padLeft(2, '0')}:${ahora.minute.toString().padLeft(2, '0')}';
 
+    final avisoApi = _aiAssistantService.tieneApiKey
+        ? ''
+        : '\n\n⚠️ Aviso: `GEMINI_API_KEY` no está definida en `.env`.';
+
     _mensajes = [
       MensajeChat(
         id: 'ai_real_sync',
         esUsuario: false,
         hora: horaActual,
+        esError: !_aiAssistantService.tieneApiKey,
         texto:
-            '¡Datos reales cargados desde tu Aula Virtual (${_cursos.length} asignaturas, ${_tareas.length} tareas y ${_apuntes.length} recursos)! '
-            'Actualmente tienes ${pendientes.length} entregas pendientes:',
-        tareasSugeridas: pendientes.take(4).toList(),
+            '¡Datos reales cargados en SQLite (${_cursos.length} asignaturas, ${_tareas.length} tareas y ${_apuntes.length} apuntes)! '
+            'Tienes ${pendientes.length} entregas pendientes:$avisoApi',
+        tareasRelacionadas:
+            pendientes.take(4).map(ItemRelacionadoIA.fromTarea).toList(),
       ),
     ];
 
@@ -307,41 +398,24 @@ class AulaVirtualService extends ChangeNotifier {
       await _databaseService.actualizarEstadoTarea(tareaId, nuevoEstadoGlobal!);
     }
 
-    for (int i = 0; i < _mensajes.length; i++) {
-      final msg = _mensajes[i];
-      if (msg.tareasSugeridas.isNotEmpty) {
-        final actualizadas = msg.tareasSugeridas.map((t) {
-          return _tareas.firstWhere(
-            (actual) => actual.id == t.id,
-            orElse: () => t,
-          );
-        }).toList();
-        _mensajes[i] = MensajeChat(
-          id: msg.id,
-          texto: msg.texto,
-          esUsuario: msg.esUsuario,
-          hora: msg.hora,
-          tareasSugeridas: actualizadas,
-        );
-      }
-    }
     notifyListeners();
   }
 
-  /// Envía una consulta al Asistente IA y genera una respuesta contextual.
+  /// Envía la pregunta del alumno a Gemini (`AiAssistantService`) leyendo antes
+  /// todos los datos reales almacenados en SQLite.
   Future<void> enviarMensajeIA(
     String textoUsuario, {
     bool cambiarAVistaIA = false,
   }) async {
     final limpio = textoUsuario.trim();
-    if (limpio.isEmpty) return;
+    if (limpio.isEmpty || _consultandoIA) return;
 
     if (cambiarAVistaIA) {
       _seccionActiva = 0;
     }
 
     final ahora = TimeOfDay.now();
-    final horaActual =
+    final horaUsuario =
         '${ahora.hour.toString().padLeft(2, '0')}:${ahora.minute.toString().padLeft(2, '0')}';
 
     _mensajes.add(
@@ -349,111 +423,36 @@ class AulaVirtualService extends ChangeNotifier {
         id: 'usr_${DateTime.now().microsecondsSinceEpoch}',
         texto: limpio,
         esUsuario: true,
-        hora: horaActual,
+        hora: horaUsuario,
       ),
     );
+    _consultandoIA = true;
     notifyListeners();
 
-    await Future<void>.delayed(const Duration(milliseconds: 350));
-
-    final respuesta = _generarRespuestaContextual(limpio, horaActual);
-    _mensajes.add(respuesta);
-    notifyListeners();
-  }
-
-  MensajeChat _generarRespuestaContextual(String consulta, String hora) {
-    final q = consulta.toLowerCase();
-    final pendientes = _tareas.where((t) => !t.entregada).toList();
-    final entregadas = _tareas.where((t) => t.entregada).toList();
-
-    // Buscar si menciona alguna asignatura concreta por nombre o código
-    for (final curso in _cursos) {
-      if (q.contains(curso.codigo.toLowerCase()) ||
-          q.contains(curso.nombre.toLowerCase())) {
-        final tareasCurso =
-            _tareas.where((t) => t.cursoId == curso.id).toList();
-        final apuntesCurso =
-            _apuntes.where((a) => a.cursoId == curso.id).toList();
-        return MensajeChat(
-          id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-          esUsuario: false,
-          hora: hora,
-          texto:
-              'En "${curso.nombre}" (${curso.codigo}) tienes ${tareasCurso.where((t) => !t.entregada).length} tareas pendientes y ${apuntesCurso.length} apuntes/recursos disponibles:',
-          tareasSugeridas: tareasCurso.take(4).toList(),
-        );
-      }
-    }
-
-    if (q.contains('asignatura') || q.contains('curso') || q.contains('módulo')) {
-      final resumenCursos =
-          _cursos.map((c) => '• ${c.codigo}: ${c.nombre}').join('\n');
-      return MensajeChat(
-        id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-        esUsuario: false,
-        hora: hora,
-        texto:
-            'Tienes ${_cursos.length} asignaturas cargadas en la aplicación:\n$resumenCursos',
-        tareasSugeridas: pendientes.take(3).toList(),
-      );
-    }
-
-    if (q.contains('entregad') || q.contains('completad')) {
-      return MensajeChat(
-        id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-        esUsuario: false,
-        hora: hora,
-        texto:
-            'Tienes ${entregadas.length} tareas marcadas como entregadas/completadas en tu Aula Virtual:',
-        tareasSugeridas: entregadas.take(4).toList(),
-      );
-    }
-
-    if (q.contains('apunte') || q.contains('recurso') || q.contains('resumen')) {
-      if (_apuntes.isEmpty) {
-        return MensajeChat(
-          id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-          esUsuario: false,
-          hora: hora,
-          texto: 'Todavía no hay apuntes cargados. Pulsa "Sincronizar" tras iniciar sesión.',
-        );
-      }
-      final muestra = _apuntes
-          .take(5)
-          .map((a) => '• [${a.asignaturaCodigo}] ${a.titulo} (${a.formato})')
-          .join('\n');
-      return MensajeChat(
-        id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-        esUsuario: false,
-        hora: hora,
-        texto:
-            'Dispone de ${_apuntes.length} apuntes y recursos sincronizados. Algunos destacados:\n$muestra',
-        tareasSugeridas: pendientes.take(2).toList(),
-      );
-    }
-
-    if (q.contains('planifica') || q.contains('estudio') || q.contains('hoy')) {
-      return MensajeChat(
-        id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-        esUsuario: false,
-        hora: hora,
-        texto:
-            'Plan recomendado sobre tus ${_cursos.length} asignaturas:\n'
-            '1. Revisa y prioriza las ${pendientes.length} tareas pendientes de entrega.\n'
-            '2. Consulta los últimos recursos subidos (${_apuntes.length} disponibles en total).\n'
-            'Aquí tienes tus próximas entregas:',
-        tareasSugeridas: pendientes.take(3).toList(),
-      );
-    }
-
-    return MensajeChat(
-      id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
-      esUsuario: false,
-      hora: hora,
-      texto:
-          'Tienes ${pendientes.length} entregas pendientes de un total de ${_tareas.length} tareas sincronizadas. Puedes abrir cualquiera directamente:',
-      tareasSugeridas: pendientes.take(4).toList(),
+    final respuesta = await _aiAssistantService.consultar(
+      limpio,
+      modoPresentacion: _modoPresentacionActivo,
+      fallbackCursos: _cursos,
+      fallbackTareas: _tareas,
+      fallbackApuntes: _apuntes,
     );
+
+    final fin = TimeOfDay.now();
+    final horaRespuesta =
+        '${fin.hour.toString().padLeft(2, '0')}:${fin.minute.toString().padLeft(2, '0')}';
+
+    _mensajes.add(
+      MensajeChat(
+        id: 'ai_${DateTime.now().microsecondsSinceEpoch}',
+        texto: respuesta.mensaje,
+        esUsuario: false,
+        hora: horaRespuesta,
+        esError: respuesta.esError,
+        tareasRelacionadas: respuesta.tareasRelacionadas,
+      ),
+    );
+    _consultandoIA = false;
+    notifyListeners();
   }
 
   void _inicializarDatosMock() {
@@ -522,6 +521,7 @@ class AulaVirtualService extends ChangeNotifier {
         asignaturaCodigo: 'PMDM',
         asignaturaNombre: 'Prog. Multimedia y Dispositivos Móviles',
         titulo: 'Práctica 4: App Aula Virtual en Flutter (Clean UI)',
+        bloque: 'UT4 · Flutter',
         descripcion:
             'Desarrollar una aplicación móvil en Flutter con arquitectura limpia (theme, models, services, screens, widgets), sistema Dark UI con degradado azul-cian y asistente IA integrado.',
         fechaLimiteTexto: '14 Dic · 23:59',
@@ -537,6 +537,7 @@ class AulaVirtualService extends ChangeNotifier {
         asignaturaCodigo: 'AD',
         asignaturaNombre: 'Acceso a Datos',
         titulo: 'API REST con Spring Boot, JPA y PostgreSQL',
+        bloque: 'UT3 · Spring Data JPA',
         descripcion:
             'Implementar controladores RESTful con paginación, DTOs inmutables, validación Bean Validation y manejo global de excepciones para el microservicio académico.',
         fechaLimiteTexto: '16 Dic · 23:59',
@@ -552,6 +553,7 @@ class AulaVirtualService extends ChangeNotifier {
         asignaturaCodigo: 'PSP',
         asignaturaNombre: 'Prog. de Servicios y Procesos',
         titulo: 'Servidor Multihilo con Sockets TLS y Pool',
+        bloque: 'UT3 · Sockets y Red',
         descripcion:
             'Construir un servidor concurrente en Java utilizando ExecutorService, canales cifrados TLS 1.3 y sincronización sin bloqueos activos para mensajería en tiempo real.',
         fechaLimiteTexto: '18 Dic · 22:00',
@@ -567,6 +569,7 @@ class AulaVirtualService extends ChangeNotifier {
         asignaturaCodigo: 'DI',
         asignaturaNombre: 'Desarrollo de Interfaces',
         titulo: 'Sistema de Diseño Dark UI & Auditoría WCAG AA',
+        bloque: 'UT4 · Sistemas de Diseño',
         descripcion:
             'Documentar tokens de color, radios geométricos, contraste tipográfico AA/AAA y pruebas automatizadas de widgets sobre componentes reutilizables.',
         fechaLimiteTexto: '20 Dic · 23:59',
@@ -582,6 +585,7 @@ class AulaVirtualService extends ChangeNotifier {
         asignaturaCodigo: 'SGE',
         asignaturaNombre: 'Sistemas de Gestión Empresarial',
         titulo: 'Módulo Personalizado Odoo 17 en Python ORM',
+        bloque: 'UT2 · Desarrollo ERP',
         descripcion:
             'Creación de modelos heredados, vistas XML Kanban/Tree y reglas de seguridad ir.model.access para gestión de matrículas de FP.',
         fechaLimiteTexto: 'Entregada · 9.5',
@@ -637,14 +641,22 @@ class AulaVirtualService extends ChangeNotifier {
       ),
     ];
 
+    final textoBienvenida = _aiAssistantService.tieneApiKey
+        ? '¡Hola! Inicia sesión en "Aula Web" y pulsa "Sincronizar" para guardar tus asignaturas, tareas y apuntes reales en SQLite. Pregúntame lo que necesites en lenguaje natural:'
+        : '¡Hola! Inicia sesión en "Aula Web" y pulsa "Sincronizar" para cargar tus datos reales en SQLite.\n\n⚠️ Aviso: `GEMINI_API_KEY` está vacía en `.env`.';
+
     _mensajes = [
       MensajeChat(
         id: 'ai_welcome',
         esUsuario: false,
-        hora: '18:00',
-        texto:
-            '¡Hola! Inicia sesión en la pestaña "Aula Web" y pulsa "Sincronizar" para cargar tus asignaturas, apuntes y tareas reales desde el Aula Virtual en SQLite. Mientras tanto, aquí tienes una vista previa:',
-        tareasSugeridas: _tareas.where((t) => !t.entregada).take(3).toList(),
+        hora: '18:30',
+        esError: !_aiAssistantService.tieneApiKey,
+        texto: textoBienvenida,
+        tareasRelacionadas: _tareas
+            .where((t) => !t.entregada)
+            .take(3)
+            .map(ItemRelacionadoIA.fromTarea)
+            .toList(),
       ),
     ];
   }

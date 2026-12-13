@@ -3,13 +3,18 @@ import 'package:edu_ai_clm/main.dart';
 import 'package:edu_ai_clm/models/apunte.dart';
 import 'package:edu_ai_clm/models/curso.dart';
 import 'package:edu_ai_clm/models/tarea.dart';
+import 'package:edu_ai_clm/services/ai_assistant_service.dart';
+import 'package:edu_ai_clm/services/aula_virtual_service.dart';
+import 'package:edu_ai_clm/services/database_service.dart';
 import 'package:edu_ai_clm/services/moodle_scraper_service.dart';
 import 'package:edu_ai_clm/services/session_service.dart';
 import 'package:edu_ai_clm/theme/app_colors.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const String _sampleMoodleCourseHtml = '''
 <!DOCTYPE html>
@@ -29,21 +34,6 @@ const String _sampleMoodleCourseHtml = '''
             <div data-region="activity-dates" class="activity-dates">
               <div><strong>Cierre:</strong> martes, 16 de diciembre de 2026, 23:59</div>
             </div>
-            <div data-region="completion-info" class="completion-info">
-              <button class="btn btn-outline-secondary">Marcar como hecho</button>
-            </div>
-          </div>
-        </li>
-        <li class="activity activity-wrapper assign modtype_assign" id="module-902" data-for="cmitem" data-id="902">
-          <div class="activity-item">
-            <div class="activityname">
-              <a href="https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=902" class="aalink stretched-link">
-                <span class="instancename">Práctica 1: Dart Básico<span class="accesshide "> Tarea</span></span>
-              </a>
-            </div>
-            <div data-region="completion-info" class="completion-info">
-              <span class="badge bg-success">Hecho</span>
-            </div>
           </div>
         </li>
         <li class="activity activity-wrapper resource modtype_resource" id="module-903" data-for="cmitem" data-id="903">
@@ -56,24 +46,6 @@ const String _sampleMoodleCourseHtml = '''
             </div>
           </div>
         </li>
-        <li class="activity activity-wrapper folder modtype_folder" id="module-904" data-for="cmitem" data-id="904">
-          <div class="activity-item">
-            <div class="activityname">
-              <a href="/mod/folder/view.php?id=904" class="aalink">
-                <span class="instancename">Ejemplos de Código<span class="accesshide "> Carpeta</span></span>
-              </a>
-            </div>
-          </div>
-        </li>
-        <li class="activity activity-wrapper url modtype_url" id="module-905" data-for="cmitem" data-id="905">
-          <div class="activity-item">
-            <div class="activityname">
-              <a href="https://aulasciclos2627.castillalamancha.es/mod/url/view.php?id=905" class="aalink">
-                <span class="instancename">Documentación Dart.dev<span class="accesshide "> URL</span></span>
-              </a>
-            </div>
-          </div>
-        </li>
       </ul>
     </li>
   </ul>
@@ -82,35 +54,43 @@ const String _sampleMoodleCourseHtml = '''
 ''';
 
 void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    DatabaseService.instance.modoPresentacionActivo = false;
+    dotenv.testLoad(fileInput: '');
+  });
+
   testWidgets(
-    'Navegación por las 4 secciones, acceso a Aula Ciclos 26/27 y estado Conectado',
+    'Sesión caducada en ámbar, banner Reconectar y Modo Presentación en BottomSheet',
     (WidgetTester tester) async {
       final sessionService = SessionService.forTesting();
 
       await tester.pumpWidget(EduAiClmApp(sessionService: sessionService));
+      await tester.pumpAndSettle();
 
       final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
       expect(scaffold.backgroundColor, AppColors.scaffoldBackground);
+      expect(scaffold.resizeToAvoidBottomInset, isTrue);
       expect(find.text('Sin sesión'), findsOneWidget);
 
-      // Simular captura nativa en aulasciclos2627.castillalamancha.es
+      // 1. Conectar sesión -> cabecera muestra "Conectado"
       sessionService.updateSession(
         moodleSession: 'moodle_sess_9876543210abcdef',
         sesskey: 'S3ssK3yClm2026',
         baseUrl: 'https://aulasciclos2627.castillalamancha.es',
-        sourceUrl:
-            'https://aulasciclos2627.castillalamancha.es/my/courses.php',
       );
       await tester.pumpAndSettle();
-
       expect(find.text('Conectado'), findsOneWidget);
-      expect(
-        sessionService.baseUrl,
-        equals('https://aulasciclos2627.castillalamancha.es'),
-      );
 
-      // Cambiar a "Aula Web" y comprobar URL inicial y acceso rápido a EducamosCLM
-      await tester.tap(find.text('Aula Web'));
+      // 2. Simular caducidad de sesión (redirección a cerbero.jccm.es)
+      sessionService.markSessionExpired(reason: 'Redirección a cerbero.jccm.es');
+      await tester.pumpAndSettle();
+
+      expect(find.text('Sesión caducada'), findsOneWidget);
+      expect(find.text('Reconectar'), findsOneWidget);
+
+      // 3. Pulsar "Reconectar" lleva directo a la pestaña "Aula Web"
+      await tester.tap(find.text('Reconectar'));
       await tester.pumpAndSettle();
       expect(
         find.textContaining(
@@ -118,11 +98,161 @@ void main() {
         ),
         findsWidgets,
       );
-      expect(find.text('Portal EducamosCLM'), findsOneWidget);
+
+      // 4. Pulsar el avatar abre el BottomSheet con el interruptor de Modo Presentación
+      await tester.tap(find.byIcon(Icons.person_rounded).first);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Modo Presentación (mantener caché local)'),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getBool(AulaVirtualService.prefKeyModoPresentacion),
+        isTrue,
+      );
+      expect(DatabaseService.instance.modoPresentacionActivo, isTrue);
+      expect(await DatabaseService.instance.limpiarCache(), isFalse);
     },
   );
 
-  test('MoodleScraperService extrae tareas y apuntes desde HTML Moodle 4.x', () {
+  testWidgets(
+    'Navegación directa a Aula Web al pulsar tarjetas del chat y filas de listas',
+    (WidgetTester tester) async {
+      final sessionService = SessionService.forTesting();
+      await tester.pumpWidget(EduAiClmApp(sessionService: sessionService));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Ir a entrega').first);
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining(
+          'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=88101',
+        ),
+        findsWidgets,
+      );
+
+      await tester.tap(find.text('Tareas y Apuntes'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('API REST con Spring Boot, JPA y PostgreSQL'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining(
+          'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=88102',
+        ),
+        findsWidgets,
+      );
+    },
+  );
+
+  test(
+    'MoodleScraperService marca sesión caducada si el servidor redirige a cerbero.jccm.es',
+    () async {
+      final session = SessionService.forTesting();
+      session.updateSession(
+        moodleSession: 'expired_cookie',
+        sesskey: 'expired_sesskey',
+        baseUrl: 'https://aulasciclos2627.castillalamancha.es',
+      );
+
+      final mockClient = MockClient((http.Request req) async {
+        return http.Response(
+          'Redirecting to Cerbero',
+          302,
+          headers: {'location': 'https://cerbero.jccm.es/sso/login'},
+        );
+      });
+
+      final scraper = MoodleScraperService(
+        sessionService: session,
+        httpClient: mockClient,
+      );
+
+      await expectLater(
+        scraper.sincronizarTodo(),
+        throwsA(isA<MoodleSessionRequiredException>()),
+      );
+      expect(session.isExpired, isTrue);
+    },
+  );
+
+  test(
+    'AiAssistantService llama a gemini-3.5-flash-lite y soporta respaldo en Modo Presentación',
+    () async {
+      final aiSinKey = AiAssistantService(apiKeyOverride: '');
+      final aviso = await aiSinKey.consultar('¿Qué entregas tengo?');
+      expect(aviso.esError, isTrue);
+
+      // Con Modo Presentación activo responde al instante sobre los datos locales
+      final respaldoDemo = await aiSinKey.consultar(
+        '¿Qué entregas tengo?',
+        modoPresentacion: true,
+        fallbackCursos: const [
+          Curso(
+            id: '1',
+            codigo: 'PMDM',
+            nombre: 'Prog. Multimedia',
+            urlAulaVirtual:
+                'https://aulasciclos2627.castillalamancha.es/course/view.php?id=1',
+          ),
+        ],
+        fallbackTareas: const [
+          Tarea(
+            id: 't1',
+            cursoId: '1',
+            asignaturaCodigo: 'PMDM',
+            asignaturaNombre: 'Prog. Multimedia',
+            titulo: 'Práctica Final Flutter',
+            fechaLimiteTexto: '18 Dic · 23:59',
+            entregada: false,
+            urlEntrega:
+                'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=901',
+          ),
+        ],
+      );
+      expect(respaldoDemo.esError, isFalse);
+      expect(respaldoDemo.tareasRelacionadas.length, 1);
+
+      // Llamada REST simulada a Gemini con JSON válido
+      final mockClient = MockClient((http.Request req) async {
+        expect(req.headers['x-goog-api-key'], 'demo_key');
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {
+                        'text': jsonEncode({
+                          'mensaje': 'Todo al día en PMDM.',
+                          'tareas_relacionadas': [],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+        );
+      });
+
+      final aiOnline = AiAssistantService(httpClient: mockClient);
+      dotenv.testLoad(fileInput: 'GEMINI_API_KEY=demo_key');
+      expect(aiOnline.tieneApiKey, isTrue);
+      final ok = await aiOnline.consultar('Hola');
+      expect(ok.esError, isFalse);
+      expect(ok.mensaje, 'Todo al día en PMDM.');
+    },
+  );
+
+  test('MoodleScraperService extrae tareas y apuntes y serializa a SQLite', () {
     const curso = Curso(
       id: '305',
       codigo: 'PMDM',
@@ -137,115 +267,298 @@ void main() {
       baseUrl: 'https://aulasciclos2627.castillalamancha.es',
     );
 
-    // 2 tareas (mod/assign): una pendiente con fecha y otra entregada ("Hecho")
-    expect(resultado.tareas.length, 2);
-    expect(resultado.tareas[0].titulo, 'Entrega Proyecto Flutter');
-    expect(resultado.tareas[0].fechaLimiteTexto, '16 Dic · 23:59');
-    expect(resultado.tareas[0].entregada, isFalse);
+    expect(resultado.tareas.length, 1);
+    expect(resultado.apuntes.length, 1);
     expect(
-      resultado.tareas[0].urlEntrega,
-      'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=901',
+      Tarea.fromSqlMap(resultado.tareas.first.toSqlMap()).titulo,
+      'Entrega Proyecto Flutter',
     );
-
-    expect(resultado.tareas[1].titulo, 'Práctica 1: Dart Básico');
-    expect(resultado.tareas[1].entregada, isTrue);
-
-    // 3 apuntes: PDF (mod/resource), Carpeta (mod/folder) y Enlace URL (mod/url)
-    expect(resultado.apuntes.length, 3);
-    expect(resultado.apuntes[0].titulo, 'Guía Oficial Flutter 3');
-    expect(resultado.apuntes[0].formato, 'PDF');
-    expect(resultado.apuntes[0].unidad, 'Unidad 1: Arquitectura Móvil');
-
-    expect(resultado.apuntes[1].titulo, 'Ejemplos de Código');
-    expect(resultado.apuntes[1].formato, 'Carpeta');
     expect(
-      resultado.apuntes[1].url,
-      'https://aulasciclos2627.castillalamancha.es/mod/folder/view.php?id=904',
+      Tarea.fromSqlMap(resultado.tareas.first.toSqlMap()).bloque,
+      'Unidad 1: Arquitectura Móvil',
     );
-
-    expect(resultado.apuntes[2].titulo, 'Documentación Dart.dev');
-    expect(resultado.apuntes[2].formato, 'Enlace URL');
+    expect(
+      Apunte.fromSqlMap(resultado.apuntes.first.toSqlMap()).titulo,
+      'Guía Oficial Flutter 3',
+    );
   });
 
-  test('MoodleScraperService sincroniza vía AJAX con cabecera Cookie MoodleSession', () async {
-    final session = SessionService.forTesting();
-    session.updateSession(
-      moodleSession: 'cookie_secreta_12345',
-      sesskey: 'sess_abc99',
-      baseUrl: 'https://aulasciclos2627.castillalamancha.es',
-    );
+  test(
+    'MoodleScraperService extrae TODOS los bloques (assign/index, resources.php, secciones y AJAX state) deduplicando por URL',
+    () async {
+      const assignIndexHtml = '''
+      <html><body class="loggedin"><script>var M = {"cfg":{"sesskey":"abc"}};</script>
+      <table class="generaltable">
+        <thead>
+          <tr><th>Tema</th><th>Tareas</th><th>Fecha de entrega</th><th>Entrega</th><th>Calificación</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Tema 1</td>
+            <td><a href="https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=1001">Práctica 1.1: Setup SDK</a></td>
+            <td>lunes, 2 de noviembre de 2026, 23:59</td>
+            <td>Enviado para calificar</td>
+            <td>9,50</td>
+          </tr>
+          <tr>
+            <td></td>
+            <td><a href="view.php?id=1002">Práctica 1.2: Layouts</a></td>
+            <td>viernes, 20 de diciembre de 2026, 23:59</td>
+            <td>Sin entrega</td>
+            <td>-</td>
+          </tr>
+          <tr class="tabledivider"><td colspan="5"></td></tr>
+          <tr>
+            <td>UT2: Persistencia</td>
+            <td><a href="/mod/assign/view.php?id=1003">Práctica 2.1: SQLite</a></td>
+            <td>-</td>
+            <td>No entregado</td>
+            <td>-</td>
+          </tr>
+        </tbody>
+      </table>
+      </body></html>
+      ''';
 
-    final mockClient = MockClient((http.Request req) async {
-      expect(req.headers['Cookie'], 'MoodleSession=cookie_secreta_12345');
+      const resourcesIndexHtml = '''
+      <html><body class="loggedin"><script>var M = {"cfg":{"sesskey":"abc"}};</script>
+      <table class="generaltable mod_index">
+        <thead>
+          <tr><th>Tema</th><th>Nombre</th><th>Descripción</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Tema 1</td>
+            <td><img src="/f/pdf.png" /><a href="/mod/resource/view.php?id=2001">Tema 1 - Teoría PDF</a></td>
+            <td>Introducción</td>
+          </tr>
+          <tr>
+            <td></td>
+            <td><a href="/mod/folder/view.php?id=2002">Ejercicios Resueltos T1</a></td>
+            <td>Carpeta</td>
+          </tr>
+          <tr>
+            <td>UT2: Persistencia</td>
+            <td><a href="/mod/url/view.php?id=2003">Docs Oficiales SQLite</a></td>
+            <td>Enlace</td>
+          </tr>
+          <tr>
+            <td>UT3: Red y APIs</td>
+            <td><a href="/mod/page/view.php?id=2004">Apuntes HTTP &amp; REST</a></td>
+            <td>Página</td>
+          </tr>
+          <tr>
+            <td></td>
+            <td><a href="/mod/book/view.php?id=2005">Manual Completo API</a></td>
+            <td>Libro</td>
+          </tr>
+        </tbody>
+      </table>
+      </body></html>
+      ''';
 
-      if (req.url.path == '/lib/ajax/service.php' &&
-          req.url.query.contains(
-            'core_course_get_enrolled_courses_by_timeline_classification',
-          )) {
-        return http.Response.bytes(
-          utf8.encode(
-            jsonEncode([
-              {
-                'error': false,
-                'data': {
-                  'courses': [
-                    {
-                      'id': 305,
-                      'fullname': 'Programación Multimedia',
-                      'shortname': 'PMDM',
-                      'coursecategory': '2º DAM',
-                      'hasprogress': true,
-                      'progress': 80,
-                      'viewurl':
-                          'https://aulasciclos2627.castillalamancha.es/course/view.php?id=305',
+      const mainCourseOneSectionPerPageHtml = '''
+      <html><body class="loggedin"><script>var M = {"cfg":{"sesskey":"abc"}};</script>
+      <ul class="topics">
+        <li id="section-0" class="section main" data-for="section">
+          <h3 class="sectionname">General</h3>
+          <ul>
+            <li class="activity resource modtype_resource" id="module-2000" data-id="2000">
+              <div class="activityname">
+                <a href="https://aulasciclos2627.castillalamancha.es/mod/resource/view.php?id=2000">
+                  <span class="instancename">Guía Docente<span class="accesshide"> Archivo</span></span>
+                </a>
+              </div>
+            </li>
+          </ul>
+        </li>
+      </ul>
+      <div class="section-navigation">
+        <a href="https://aulasciclos2627.castillalamancha.es/course/section.php?id=504">Ir a UT4</a>
+      </div>
+      </body></html>
+      ''';
+
+      const sectionUt4Html = '''
+      <html><body class="loggedin"><script>var M = {"cfg":{"sesskey":"abc"}};</script>
+      <div class="course-section" data-for="section">
+        <h3 class="sectionname">UT4: IA Generativa</h3>
+        <ul>
+          <li class="activity resource modtype_resource" id="module-2006" data-id="2006">
+            <div class="activityname">
+              <a href="/mod/resource/view.php?id=2006">
+                <span class="instancename">Integración Gemini REST.pdf<span class="accesshide"> Archivo</span></span>
+              </a>
+            </div>
+          </li>
+        </ul>
+      </div>
+      </body></html>
+      ''';
+
+      final stateJson = jsonEncode({
+        'section': [
+          {'id': '501', 'number': 1, 'title': 'Tema 1'},
+          {'id': '504', 'number': 4, 'title': 'UT4: IA Generativa'},
+        ],
+        'cm': [
+          // Duplicada con assign/index.php -> NO debe duplicarse ni pisar su estado
+          {
+            'id': '1001',
+            'sectionid': '501',
+            'name': 'Práctica 1.1: Setup SDK',
+            'module': 'assign',
+            'url':
+                'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=1001',
+          },
+          // Cuestionario en UT4 que no sale en assign/index.php ni resources.php
+          {
+            'id': '3001',
+            'sectionid': '504',
+            'name': 'Test Evaluable UT4',
+            'module': 'quiz',
+            'completionstate': 0,
+            'url':
+                'https://aulasciclos2627.castillalamancha.es/mod/quiz/view.php?id=3001',
+          },
+        ],
+      });
+
+      final session = SessionService.forTesting();
+      session.updateSession(
+        moodleSession: 'valid_moodle_cookie',
+        sesskey: 'valid_sesskey',
+        baseUrl: 'https://aulasciclos2627.castillalamancha.es',
+      );
+
+      final mockClient = MockClient((http.Request req) async {
+        expect(req.headers['Cookie'], 'MoodleSession=valid_moodle_cookie');
+
+        if (req.url.path == '/lib/ajax/service.php') {
+          final info = req.url.queryParameters['info'] ?? '';
+          if (info ==
+              'core_course_get_enrolled_courses_by_timeline_classification') {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode([
+                  {
+                    'error': false,
+                    'data': {
+                      'courses': [
+                        {
+                          'id': 305,
+                          'fullname': 'Programación Multimedia',
+                          'shortname': 'PMDM',
+                          'viewurl':
+                              'https://aulasciclos2627.castillalamancha.es/course/view.php?id=305',
+                        },
+                      ],
                     },
-                  ],
-                },
-              },
-            ]),
-          ),
-          200,
-          headers: {'content-type': 'application/json; charset=utf-8'},
-        );
-      }
+                  },
+                ]),
+              ),
+              200,
+            );
+          }
+          if (info == 'core_calendar_get_action_events_by_timesort') {
+            // Completa la fecha límite que faltaba ("-") en id=1003
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode([
+                  {
+                    'error': false,
+                    'data': {
+                      'events': [
+                        {
+                          'timesort': 1797977940,
+                          'url':
+                              'https://aulasciclos2627.castillalamancha.es/mod/assign/view.php?id=1003',
+                        },
+                      ],
+                    },
+                  },
+                ]),
+              ),
+              200,
+            );
+          }
+          if (info == 'core_courseformat_get_state') {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode([
+                  {'error': false, 'data': stateJson},
+                ]),
+              ),
+              200,
+            );
+          }
+        }
 
-      if (req.url.path == '/lib/ajax/service.php' &&
-          req.url.query.contains('core_calendar_get_action_events_by_timesort')) {
-        return http.Response('[{"error":false,"data":{"events":[]}}]', 200);
-      }
+        if (req.url.path == '/mod/assign/index.php') {
+          return http.Response.bytes(utf8.encode(assignIndexHtml), 200);
+        }
+        if (req.url.path == '/course/resources.php') {
+          return http.Response.bytes(utf8.encode(resourcesIndexHtml), 200);
+        }
+        if (req.url.path == '/course/view.php') {
+          return http.Response.bytes(
+            utf8.encode(mainCourseOneSectionPerPageHtml),
+            200,
+          );
+        }
+        if (req.url.path == '/course/section.php') {
+          return http.Response.bytes(utf8.encode(sectionUt4Html), 200);
+        }
 
-      if (req.url.path == '/course/view.php') {
-        return http.Response.bytes(
-          utf8.encode(_sampleMoodleCourseHtml),
-          200,
-          headers: {'content-type': 'text/html; charset=utf-8'},
-        );
-      }
+        return http.Response('Not Found', 404);
+      });
 
-      return http.Response('Not Found', 404);
-    });
+      final scraper = MoodleScraperService(
+        sessionService: session,
+        httpClient: mockClient,
+      );
 
-    final scraper = MoodleScraperService(
-      sessionService: session,
-      httpClient: mockClient,
-    );
+      final res = await scraper.sincronizarTodo();
 
-    final syncResult = await scraper.sincronizarTodo();
-    expect(syncResult.cursos.length, 1);
-    expect(syncResult.cursos.first.codigo, 'PMDM');
-    expect(syncResult.tareas.length, 2);
-    expect(syncResult.apuntes.length, 3);
+      expect(res.cursos.length, 1);
 
-    // Verificar mapeo SQLite ida y vuelta
-    final cursoReconstruido =
-        Curso.fromSqlMap(syncResult.cursos.first.toSqlMap());
-    final tareaReconstruida =
-        Tarea.fromSqlMap(syncResult.tareas.first.toSqlMap());
-    final apunteReconstruido =
-        Apunte.fromSqlMap(syncResult.apuntes.first.toSqlMap());
+      // Tareas: 3 de assign/index.php + 1 quiz de core_courseformat_get_state = 4 únicas
+      expect(res.tareas.length, 4);
+      final t1 = res.tareas.firstWhere((t) => t.id == 'assign_1001');
+      final t2 = res.tareas.firstWhere((t) => t.id == 'assign_1002');
+      final t3 = res.tareas.firstWhere((t) => t.id == 'assign_1003');
+      final tQuiz = res.tareas.firstWhere((t) => t.id == 'quiz_3001');
 
-    expect(cursoReconstruido.nombre, 'Programación Multimedia');
-    expect(tareaReconstruida.titulo, 'Entrega Proyecto Flutter');
-    expect(apunteReconstruido.tipoRecurso, 'PDF');
-  });
+      expect(t1.entregada, isTrue);
+      expect(t1.bloque, 'Tema 1');
+      expect(t2.entregada, isFalse);
+      expect(t2.bloque, 'Tema 1'); // Heredado de la fila superior del mismo bloque
+      expect(t3.entregada, isFalse);
+      expect(t3.bloque, 'UT2: Persistencia');
+      expect(t3.fechaLimiteTexto, isNot('Sin fecha')); // Completada por calendario AJAX
+      expect(tQuiz.bloque, 'UT4: IA Generativa');
+      expect(tQuiz.entregada, isFalse);
+
+      // Apuntes: 5 de resources.php + 1 de General + 1 de section.php (UT4) = 7 únicos
+      expect(res.apuntes.length, 7);
+      expect(
+        res.apuntes.any(
+          (a) =>
+              a.titulo == 'Ejercicios Resueltos T1' &&
+              a.unidad == 'Tema 1' &&
+              a.formato == 'Carpeta',
+        ),
+        isTrue,
+      );
+      expect(
+        res.apuntes.any(
+          (a) =>
+              a.titulo == 'Integración Gemini REST.pdf' &&
+              a.unidad == 'UT4: IA Generativa' &&
+              a.formato == 'PDF',
+        ),
+        isTrue,
+      );
+    },
+  );
 }
